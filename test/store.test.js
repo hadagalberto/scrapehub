@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Worker } from "node:worker_threads";
 import { GatewayStore } from "../gateway/store.js";
+import { writeAtomically } from "../gateway/atomicFile.js";
 import { tempDir, writeJson } from "../test-support/fixtures.js";
 
 test("quota persists across instances, separates periods and resets by API", () => {
@@ -109,4 +112,38 @@ test("concurrent store writers retain both usage counters and keep the JSON read
   assert.equal(store.getUsage("alpha", "monthly"), 16);
   assert.equal(store.getUsage("beta", "monthly"), 16);
   assert.deepEqual(store.getCached("fixture", 120), ["x".repeat(64 * 1024)]);
+});
+
+test("a reservation from an exited process no longer blocks a quota slot", () => {
+  const path = join(tempDir(), "store.json");
+  const store = new GatewayStore(path);
+  const { NODE_OPTIONS: _nodeOptions, ...env } = process.env;
+  const child = spawnSync(process.execPath, [
+    "--input-type=module", "--eval",
+    'const { GatewayStore } = await import(process.argv[1]); new GatewayStore(process.argv[2]).reserveUsage("alpha", "monthly", 1);',
+    new URL("../gateway/store.js", import.meta.url).href, path,
+  ], { env, timeout: 3000, maxBuffer: 4096, windowsHide: true, encoding: "utf8" });
+  assert.ifError(child.error);
+  assert.equal(child.status, 0, child.stderr);
+  const pendingPath = path + ".pending";
+  assert.equal(JSON.parse(readFileSync(pendingPath, "utf8"))[0].pid, child.pid);
+
+  // The first process exited without using its reservation. The one available slot can be reassigned.
+  const { used, reservation } = store.reserveUsage("alpha", "monthly", 1);
+  assert.equal(used, 0);
+  assert.equal(reservation.pid, process.pid);
+  store.releaseUsage(reservation);
+  assert.equal(existsSync(pendingPath), false);
+  assert.deepEqual(store.raw(), { usage: {}, cache: {}, logs: [] });
+});
+
+test("a failed atomic replacement removes its temporary file and preserves the target", () => {
+  const dir = tempDir();
+  const blocked = join(dir, "store.json");
+  mkdirSync(blocked);
+  writeFileSync(join(blocked, "marker"), "preserve");
+  // Renaming a regular file over a nonempty directory fails on both Windows and POSIX.
+  assert.throws(() => writeAtomically(blocked, "{}"));
+  assert.deepEqual(readdirSync(dir), ["store.json"]);
+  assert.equal(readFileSync(join(blocked, "marker"), "utf8"), "preserve");
 });

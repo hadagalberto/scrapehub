@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { join } from "node:path";
 import { after, before, beforeEach, test } from "node:test";
@@ -15,6 +15,7 @@ app.set("env", "test");
 const server = createServer(app);
 const configPath = join(home, "config.json");
 const storePath = join(home, "data", "store.json");
+mkdirSync(join(home, "data"));
 const primary = { name: "primary", api: "serpapi", engine: "serp", priority: 1, monthlyQuota: 4, enabled: true };
 const backup = { name: "backup", api: "brave", engine: "serp", priority: 2, monthlyQuota: 6, enabled: true };
 const web = { ...primary, name: "web", engine: "web" };
@@ -37,9 +38,9 @@ beforeEach(() => {
   writeJson(storePath, { usage: {}, cache: {}, logs: [] });
 });
 
-function call(path, method = "GET", body, extraHeaders = {}) {
+function call(path, method = "GET", body, extraHeaders = {}, raw = false) {
   return new Promise((resolve, reject) => {
-    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const payload = body === undefined || raw ? body : JSON.stringify(body);
     const req = request({
       hostname: "127.0.0.1",
       port: server.address().port,
@@ -80,6 +81,39 @@ function call(path, method = "GET", body, extraHeaders = {}) {
     req.end(payload);
   });
 }
+
+test("invalid JSON and oversized request bodies get specific REST errors", async () => {
+  // RFC 9110 §§15.5.1, 15.5.14 distinguish malformed requests from oversized contents.
+  assert.deepEqual(await call("/api/search", "POST", '{"q":"fixture",}', {}, true), {
+    status: 400, body: { error: "corpo da requisicao precisa conter JSON valido" },
+  });
+  const body = { q: "x".repeat(100 * 1024) };
+  assert.deepEqual(await call("/api/search", "POST", body), {
+    status: 413, body: { error: "corpo da requisicao excede o limite de 100 KiB" },
+  });
+  assert.deepEqual(await call("/api/config"), { status: 200, body: config });
+});
+
+test("REST identifies an invalid on-disk config and accepts a repair", async (t) => {
+  const requests = fakeFetch(t, () => assert.fail("A corrupt configuration cannot select a provider"));
+  // Both JSON syntax and the top-level provider list must be valid for routing.
+  for (const [source, message] of [
+    ['{"providers": [fixture', "config.json contem JSON invalido"],
+    ['{"providers":[null]}', "config.json precisa de uma lista 'providers' com objetos"],
+  ]) {
+    writeFileSync(configPath, source);
+    const error = message + ". Corrija o arquivo no diretorio do ScrapeHub.";
+    for (const reply of [
+      await call("/api/config"),
+      await call("/api/status"),
+      await call("/api/search", "POST", { engine: "serp", q: "demo" }),
+    ]) assert.deepEqual(reply, { status: 500, body: { error } });
+    assert.equal(readFileSync(configPath, "utf8"), source);
+  }
+  assert.equal(requests.length, 0);
+  assert.deepEqual(await call("/api/config", "PUT", config), { status: 200, body: { ok: true } });
+  assert.deepEqual(await call("/api/config"), { status: 200, body: config });
+});
 
 test("REST search validates the engine and reports cache and quota usage", async (t) => {
   process.env.SERPAPI_API_KEY = "dummy-dashboard";

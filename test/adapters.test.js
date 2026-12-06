@@ -220,6 +220,20 @@ test("SerpApi surfaces error envelopes instead of normalizing them to zero resul
   });
 });
 
+test("SerpApi error envelopes hide the selected credential and retain a short explanation", async (t) => {
+  const adapter = adapterFor("serpapi");
+  const key = "synthetic-" + "envelope-credential";
+  let detail = "rejected " + key + " " + "x".repeat(250);
+  fakeFetch(t, () => jsonResponse({ error: detail }));
+  // SerpApi puts application errors in the error field. Redact the key before applying the 200-character detail cap.
+  // https://serpapi.com/api-status-and-error-codes
+  await assert.rejects(adapter.search("web", { q: "example" }, key), {
+    message: "serpapi: rejected [redacted] " + "x".repeat(180),
+  });
+  detail = { internal: key };
+  await assert.rejects(adapter.search("web", { q: "example" }, key), { message: "serpapi: erro do provider" });
+});
+
 test("HTTP errors keep status and only credential-related failures opt into key rotation", async (t) => {
   let response;
   fakeFetch(t, () => response);
@@ -323,6 +337,22 @@ test("provider text is decoded across chunks and oversized response streams are 
   assert.equal(requests.length, 2);
 });
 
+test("oversized upstream errors stop reading and retain only a bounded diagnostic", async (t) => {
+  let cancelled = false;
+  const prefix = "quota exceeded " + "x".repeat(4100);
+  fakeFetch(t, () => new Response(new ReadableStream({
+    start(stream) { stream.enqueue(new TextEncoder().encode(prefix)); },
+    cancel() { cancelled = true; },
+  }), { status: 403 }));
+
+  // The audited 4 KiB preview can end inside arbitrary provider text. Report a generic detail
+  // while retaining the quota indication in the consumed prefix for key rotation.
+  await assert.rejects(new BaseAdapter()._get(site), {
+    constructor: ProviderError, status: 403, retryNextKey: true, message: "http 403: resposta de erro extensa",
+  });
+  assert.equal(cancelled, true);
+});
+
 test("malformed upstream JSON does not include the input in diagnostics", async (t) => {
   const adapter = new BaseAdapter();
   let body = "fixture credential fragment";
@@ -355,6 +385,24 @@ test("Outscraper pending work is not accepted as a successful empty result", asy
   assert.equal(requests[0].url.searchParams.get("async"), "false");
 });
 
+test("Outscraper Instagram normalizes completed batches and rejects pending receipts", async (t) => {
+  const adapter = adapterFor("outscraper");
+  const profile = { username: "fixture_shop", followers: 12, biography: "Synthetic profile" };
+  let complete = true;
+  const requests = fakeFetch(t, () => complete
+    ? jsonResponse({ data: [[profile]] })
+    : jsonResponse({ id: "fixture-job", status: "Pending" }, 202));
+  // The nested group contains one completed profile. A job receipt contains no profile to normalize.
+  assert.deepEqual(await adapter.search("instagram", { handle: "fixture_shop" }), [{
+    title: "fixture_shop", url: "https://instagram.com/fixture_shop", snippet: "12 seguidores · Synthetic profile", extra: profile,
+  }]);
+  complete = false;
+  await assert.rejects(adapter.search("instagram", { handle: "fixture_shop" }), /nao retornou resultados concluidos/);
+  assert.deepEqual(requests.map(({ url }) => [url.pathname, url.searchParams.get("query"), url.searchParams.get("async")]), [
+    ["/instagram/profiles", "fixture_shop", "false"], ["/instagram/profiles", "fixture_shop", "false"],
+  ]);
+});
+
 test("derived links keep marketplace, path segments and query parameters in their intended positions", async (t) => {
   fakeFetch(t, ({ url }) => {
     if (url.pathname.endsWith("/shopify/products")) {
@@ -363,6 +411,7 @@ test("derived links keep marketplace, path segments and query parameters in thei
     if (url.searchParams.get("engine") === "amazon_product") {
       return jsonResponse({ product_result: { title: "Fixture" } });
     }
+    if (url.pathname.endsWith("/youtube/video")) return jsonResponse({ videoId: "result#demo", title: "Fixture" });
     return jsonResponse({ title: "Fixture" });
   });
   // RFC 3986 §2.2 treats ?, # and & as delimiters. When they are data they need percent encoding.
@@ -371,6 +420,10 @@ test("derived links keep marketplace, path segments and query parameters in thei
   const adapter = adapterFor("serpapi");
   const [video] = await adapter.search("youtube", { v: "sample&fixture" });
   assert.equal(video.url, "https://www.youtube.com/watch?v=sample%26fixture");
+  const [hasDataVideo] = await adapterFor("hasdata").search("youtube", { v: "requested" });
+  assert.equal(hasDataVideo.url, "https://www.youtube.com/watch?v=result%23demo");
   const [product] = await adapter.search("amazon", { asin: "B00DEMO123", domain: "www.amazon.com.br" });
   assert.equal(product.url, "https://www.amazon.com.br/dp/B00DEMO123");
+  const [scrapedProduct] = await adapterFor("scraperapi").search("amazon", { asin: "fixture/id", domain: "www.amazon.com.br" });
+  assert.equal(scrapedProduct.url, "https://www.amazon.com.br/dp/fixture%2Fid");
 });

@@ -7,7 +7,10 @@ function escapeHtml(value) {
 
 async function fetchJson(url, opts) {
   const res = await fetch(url, opts);
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    const data = await res.json().catch(() => null);
+    throw new Error(typeof data?.error === "string" ? data.error : `HTTP ${res.status}`);
+  }
   return res.json();
 }
 
@@ -81,8 +84,8 @@ async function refreshShared() {
 async function loadPage(page) {
   try {
     await refreshShared();
-  } catch {
-    document.getElementById("cache-info").textContent = "Falha ao carregar dados do dashboard.";
+  } catch (error) {
+    document.getElementById("cache-info").textContent = `Falha ao carregar dados do dashboard: ${error.message}`;
     return;
   }
   if (page !== currentPage()) return;
@@ -91,6 +94,18 @@ async function loadPage(page) {
   if (page === "analytics") renderAnalytics();
   if (page === "history") renderHistory();
   if (page === "settings") renderSettings();
+}
+
+async function performAction(page, action) {
+  const feedback = document.getElementById("action-error");
+  feedback.textContent = "";
+  try {
+    await action();
+  } catch (error) {
+    feedback.textContent = `Falha ao atualizar o dashboard: ${error.message}`;
+    return;
+  }
+  await loadPage(page);
 }
 
 // ---- overview ----
@@ -138,17 +153,19 @@ function renderOverview() {
   for (const p of cachedStatus.providers) tbody.appendChild(renderOverviewProviderRow(p));
 }
 
-document.getElementById("providers-body").addEventListener("click", async (e) => {
-  const toggleBtn = e.target.closest(".toggle");
-  if (!toggleBtn) return;
+function toggleProvider(toggleBtn, page) {
   const name = toggleBtn.dataset.name;
   const enabling = !toggleBtn.classList.contains("on");
-  await fetch(`/api/providers/${encodeURIComponent(name)}/toggle`, {
+  return performAction(page, () => fetchJson(`/api/providers/${encodeURIComponent(name)}/toggle`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enabled: enabling }),
-  });
-  loadPage("overview");
+  }));
+}
+
+document.getElementById("providers-body").addEventListener("click", (e) => {
+  const toggleBtn = e.target.closest(".toggle");
+  if (toggleBtn) return toggleProvider(toggleBtn, "overview");
 });
 
 // ---- playground ----
@@ -197,7 +214,7 @@ document.getElementById("playground-form").addEventListener("submit", async (e) 
 
   resultBox.textContent = "Buscando...";
   try {
-    const res = await fetch("/api/search", {
+    const data = await fetchJson("/api/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -207,7 +224,6 @@ document.getElementById("playground-form").addEventListener("submit", async (e) 
         useCache: !noCache,
       }),
     });
-    const data = await res.json();
     resultBox.textContent = JSON.stringify(data, null, 2);
   } catch (err) {
     resultBox.textContent = `Erro: ${err.message}`;
@@ -417,22 +433,27 @@ document.getElementById("keys-grid").addEventListener("click", async (e) => {
     const input = document.querySelector(`input[data-envvar="${addEnvVar}"]`);
     const value = input.value.trim();
     if (!value) return;
-    e.target.disabled = true;
-    e.target.textContent = "...";
-    await fetch("/api/keys", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ envVar: addEnvVar, value }),
-    });
-    loadPage("settings");
+    const button = e.target;
+    const label = button.textContent;
+    button.disabled = true;
+    button.textContent = "...";
+    try {
+      await performAction("settings", () => fetchJson("/api/keys", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ envVar: addEnvVar, value }),
+      }));
+    } finally {
+      button.disabled = false;
+      button.textContent = label;
+    }
     return;
   }
 
   const removeEnvVar = e.target.dataset.removeEnvvar;
   if (removeEnvVar !== undefined) {
     const index = e.target.dataset.removeIndex;
-    await fetch(`/api/keys/${removeEnvVar}/${index}`, { method: "DELETE" });
-    loadPage("settings");
+    return performAction("settings", () => fetchJson(`/api/keys/${removeEnvVar}/${index}`, { method: "DELETE" }));
   }
 });
 
@@ -443,52 +464,42 @@ document.getElementById("keys-grid").addEventListener("keydown", (e) => {
   }
 });
 
-document.getElementById("settings-providers-body").addEventListener("click", async (e) => {
+document.getElementById("settings-providers-body").addEventListener("click", (e) => {
   const toggleBtn = e.target.closest(".toggle");
-  if (toggleBtn) {
-    const name = toggleBtn.dataset.name;
-    const enabling = !toggleBtn.classList.contains("on");
-    await fetch(`/api/providers/${encodeURIComponent(name)}/toggle`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled: enabling }),
-    });
-    loadPage("settings");
-    return;
-  }
+  if (toggleBtn) return toggleProvider(toggleBtn, "settings");
   const resetName = e.target.dataset.reset;
   if (resetName) {
-    await fetch(`/api/providers/${encodeURIComponent(resetName)}/reset-usage`, { method: "POST" });
-    loadPage("settings");
+    return performAction("settings", () => fetchJson(`/api/providers/${encodeURIComponent(resetName)}/reset-usage`, { method: "POST" }));
   }
 });
 
-document.getElementById("settings-providers-body").addEventListener("change", async (e) => {
+document.getElementById("settings-providers-body").addEventListener("change", (e) => {
   const field = e.target.dataset.field;
   const name = e.target.dataset.name;
   if (!field) return;
 
-  const cfg = await fetchJson("/api/config");
-  const provider = cfg.providers.find((p) => p.name === name);
-  if (!provider) return;
+  return performAction("settings", async () => {
+    const cfg = await fetchJson("/api/config");
+    const provider = cfg.providers.find((p) => p.name === name);
+    if (!provider) return;
 
-  if (field === "priority") {
-    provider.priority = Number(e.target.value) || provider.priority;
-  } else if (field === "quota") {
-    const value = Number(e.target.value) || 0;
-    if ("dailyQuota" in provider) provider.dailyQuota = value;
-    else provider.monthlyQuota = value;
-  }
+    if (field === "priority") {
+      provider.priority = Number(e.target.value) || provider.priority;
+    } else if (field === "quota") {
+      const value = Number(e.target.value) || 0;
+      if ("dailyQuota" in provider) provider.dailyQuota = value;
+      else provider.monthlyQuota = value;
+    }
 
-  await fetch("/api/config", {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(cfg),
+    await fetchJson("/api/config", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cfg),
+    });
   });
-  loadPage("settings");
 });
 
-document.getElementById("fallback-grid").addEventListener("click", async (e) => {
+document.getElementById("fallback-grid").addEventListener("click", (e) => {
   const btn = e.target.closest("button[data-move]");
   if (!btn || btn.disabled) return;
   const row = btn.closest(".fallback-row");
@@ -501,26 +512,23 @@ document.getElementById("fallback-grid").addEventListener("click", async (e) => 
   const order = rows.map((r) => r.dataset.name);
   [order[idx], order[swapWith]] = [order[swapWith], order[idx]];
 
-  await fetch(`/api/engines/${encodeURIComponent(card.dataset.engine)}/order`, {
+  return performAction("settings", () => fetchJson(`/api/engines/${encodeURIComponent(card.dataset.engine)}/order`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ order }),
-  });
-  loadPage("settings");
+  }));
 });
 
-document.getElementById("reset-all-usage").addEventListener("click", async () => {
+document.getElementById("reset-all-usage").addEventListener("click", () => {
   if (!confirm("Zerar o uso de TODOS os providers?")) return;
-  await fetch("/api/usage/reset-all", { method: "POST" });
-  loadPage("settings");
+  return performAction("settings", () => fetchJson("/api/usage/reset-all", { method: "POST" }));
 });
 
 // ---- global actions ----
 
 document.getElementById("refresh").addEventListener("click", () => loadPage(currentPage()));
-document.getElementById("clear-cache").addEventListener("click", async () => {
-  await fetch("/api/cache/clear", { method: "POST" });
-  loadPage(currentPage());
+document.getElementById("clear-cache").addEventListener("click", () => {
+  return performAction(currentPage(), () => fetchJson("/api/cache/clear", { method: "POST" }));
 });
 
 // ---- boot ----

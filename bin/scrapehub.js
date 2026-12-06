@@ -50,6 +50,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error.message);
+  console.error(`Erro ao iniciar dashboard: ${error.message}`);
   process.exitCode = 1;
 });

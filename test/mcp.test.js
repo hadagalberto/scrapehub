@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -70,6 +71,30 @@ test("MCP marks invalid arguments and routing errors as tool errors", async (t) 
   assert.equal(unavailable.isError, true);
   assert.equal(unavailable.content[0].text, "Erro: nenhum provider ativo para engine 'maps'");
   assert.equal(requests.length, 0);
+});
+
+test("MCP reports how to repair invalid configuration and reloads the repaired file", async (t) => {
+  const path = join(home, "config.json");
+  t.after(() => writeJson(path, { providers: [provider, disabled], cache: { ttlSeconds: 120 } }));
+  writeFileSync(path, '{"providers": [fixture');
+  const requests = fakeFetch(t, () => assert.fail("Invalid configuration must stop routing"));
+  // A tool execution error uses isError and exposes a useful text result.
+  // https://modelcontextprotocol.io/specification/2025-11-25/server/tools
+  for (const result of [
+    await call("scrapehub_list_providers"),
+    await call("scrapehub_search", { engine: "serp", q: "example" }),
+  ]) {
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.content, [{
+      type: "text",
+      text: "Erro: config.json contem JSON invalido. Corrija o arquivo no diretorio do ScrapeHub.",
+    }]);
+  }
+  assert.equal(requests.length, 0);
+  writeJson(path, { providers: [] });
+  const repaired = await call("scrapehub_list_providers");
+  assert.equal(repaired.isError, undefined);
+  assert.deepEqual(JSON.parse(repaired.content[0].text), []);
 });
 
 test("MCP cancellation reaches an in-flight provider", { timeout: 3000 }, async (t) => {

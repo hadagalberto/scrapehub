@@ -110,6 +110,25 @@ test("programmatic routing rejects invalid objects and engine types before tryin
   assert.equal(requests.length, 0);
 });
 
+test("search rejects malformed adapter parameters before forwarding valid values", async (t) => {
+  configure([{ name: "demo", engine: "web", api: "google_cse" }]);
+  process.env.GOOGLE_CSE_API_KEY = "dummy-router";
+  process.env.GOOGLE_CSE_CX = "dummy-search-id";
+  const requests = fakeFetch(t, () => jsonResponse({ items: [] }));
+  const router = new Router();
+  // Unsupported objects, non-finite numbers and oversized arrays cannot represent accepted parameters.
+  for (const fields of [{ a: 1 }, Infinity, [false, { a: 1 }], Array(101).fill("a")]) {
+    await assert.rejects(router.search("web", { q: "fixture", fields }), { status: 400, message: "params.fields invalido" });
+  }
+  assert.equal(requests.length, 0);
+  // URLSearchParams converts the list to its string representation, preserving order.
+  // https://url.spec.whatwg.org/#dom-urlsearchparams-set
+  assert.deepEqual(await router.search("web", { q: "fixture", fields: ["queries", "items"] }), {
+    provider: "demo", cached: false, results: [],
+  });
+  assert.equal(requests[0].url.searchParams.get("fields"), "queries,items");
+});
+
 test("failed routing reports missing keys and quota exhaustion without a network request", async (t) => {
   configure([{ ...primary, monthlyQuota: 0 }, backup]);
   delete process.env.BRAVE_API_KEY;

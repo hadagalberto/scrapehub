@@ -9,7 +9,6 @@ import {
   DEFAULT_CONFIG_PATH,
   ENV_EXAMPLE_PATH,
 } from "../gateway/paths.js";
-import { startStdioServer } from "../gateway/mcpServer.js";
 
 function bootstrapUserDir() {
   mkdirSync(USER_DATA_DIR, { recursive: true });
@@ -23,5 +22,11 @@ function bootstrapUserDir() {
   }
 }
 
-bootstrapUserDir();
-await startStdioServer();
+try {
+  bootstrapUserDir();
+  const { startStdioServer } = await import("../gateway/mcpServer.js");
+  await startStdioServer();
+} catch (error) {
+  console.error(`Erro ao iniciar MCP: ${error.message}`);
+  process.exitCode = 1;
+}

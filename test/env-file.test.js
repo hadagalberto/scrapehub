@@ -3,7 +3,7 @@ import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import dotenv from "dotenv";
-import { addKey, getKeyList, parseKeyList, removeKeyAt } from "../gateway/envFile.js";
+import { addKey, getKeyList, parseKeyList, removeKeyAt, upsertEnvVar } from "../gateway/envFile.js";
 import { tempDir } from "../test-support/fixtures.js";
 
 test("key list parsing trims values and ignores empty slots", () => {
@@ -57,4 +57,15 @@ test("credential replacement also protects legacy POSIX file permissions", () =>
   // POSIX mode 0600 grants read/write solely to the owning user. Windows uses inherited ACLs.
   if (process.platform !== "win32") assert.equal(statSync(path).mode & 0o777, 0o600);
   assert.equal(dotenv.parse(readFileSync(path)).TEST_KEYS, "fixture,dummy-second");
+});
+
+test("dotenv helpers reject invalid assignments without replacing existing contents", () => {
+  const path = join(tempDir(), ".env");
+  const original = "TEST_KEYS=fixture\n";
+  writeFileSync(path, original);
+  // The credential list separates entries on commas. Line breaks could introduce another assignment.
+  assert.throws(() => addKey(path, "TEST_KEYS", "first,second"), { status: 400 });
+  assert.throws(() => upsertEnvVar(path, "TEST_KEYS", "first\nOTHER=second"), { status: 400 });
+  assert.throws(() => upsertEnvVar(path, "TEST_KEYS\nOTHER", "second"), { status: 400 });
+  assert.equal(readFileSync(path, "utf8"), original);
 });

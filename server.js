@@ -5,7 +5,7 @@ import { realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { dashboardPort } from "./gateway/dashboardPort.js";
-import { loadConfig, CONFIG_PATH } from "./config.js";
+import { ConfigError, loadConfig, CONFIG_PATH } from "./config.js";
 import { GatewayStore, periodKey } from "./gateway/store.js";
 import { Router } from "./gateway/router.js";
 import { ADAPTERS } from "./gateway/adapters/index.js";
@@ -17,7 +17,7 @@ import { ProviderError, safeProviderMessage } from "./gateway/adapters/base.js";
 
 dotenv.config({ path: USER_ENV_PATH });
 
-const router = new Router();
+let router;
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const app = express();
@@ -241,6 +241,7 @@ app.post("/api/search", async (req, res, next) => {
   const cancel = () => { if (!res.writableEnded) controller.abort(); };
   res.once("close", cancel);
   try {
+    router ??= new Router();
     const result = await router.search(engine, { useCache, ...params }, controller.signal);
     res.json(result);
   } catch (e) {
@@ -255,6 +256,13 @@ app.post("/api/search", async (req, res, next) => {
 
 app.use((error, _req, res, next) => {
   if (res.headersSent) return next(error);
+  if (error instanceof ConfigError) return res.status(500).json({ error: error.message });
+  if (error.type === "entity.parse.failed") {
+    return res.status(400).json({ error: "corpo da requisicao precisa conter JSON valido" });
+  }
+  if (error.type === "entity.too.large") {
+    return res.status(413).json({ error: "corpo da requisicao excede o limite de 100 KiB" });
+  }
   const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599
     ? error.status : 500;
   res.status(status).json({ error: status < 500 ? "request invalido" : "erro interno do dashboard" });
@@ -262,6 +270,7 @@ app.use((error, _req, res, next) => {
 
 export function listenDashboard(onListening) {
   const port = dashboardPort();
+  router ??= new Router();
   const server = app.listen(port, "127.0.0.1", (error) => {
     if (error) return;
     const url = `http://127.0.0.1:${server.address().port}`;
@@ -269,12 +278,20 @@ export function listenDashboard(onListening) {
     onListening?.(url);
   });
   server.on("error", (error) => {
-    console.error(`Erro ao iniciar dashboard: ${error.code ?? "listen"}`);
+    const message = error.code === "EADDRINUSE"
+      ? `porta ${port} em uso. Defina outra porta com DASHBOARD_PORT.`
+      : `nao foi possivel escutar na porta ${port} (${error.code ?? "listen"}).`;
+    console.error(`Erro ao iniciar dashboard: ${message}`);
     process.exitCode = 1;
   });
   return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  listenDashboard();
+  try {
+    listenDashboard();
+  } catch (error) {
+    console.error(`Erro ao iniciar dashboard: ${error.message}`);
+    process.exitCode = 1;
+  }
 }
