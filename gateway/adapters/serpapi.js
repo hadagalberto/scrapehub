@@ -40,10 +40,15 @@ export class SerpApiAdapter extends BaseAdapter {
 
       case "youtube": {
         const mode = params.mode || (params.v ? "video" : params.channelId ? "channel" : "search");
-        if (mode === "video") return { serpEngine: "youtube_video", query: { v: params.v } };
+        if (mode === "video") {
+          if (!params.v) throw new ProviderError("serpapi youtube modo 'video' precisa de params.v");
+          return { serpEngine: "youtube_video", query: { v: params.v } };
+        }
         if (mode === "channel") {
+          if (!params.channelId) throw new ProviderError("serpapi youtube modo 'channel' precisa de params.channelId");
           return { serpEngine: "youtube_channel", query: { channel_id: String(params.channelId).replace(/^@/, ""), tab: params.tab } };
         }
+        if (!params.q) throw new ProviderError("serpapi youtube modo 'search' precisa de params.q");
         return { serpEngine: "youtube", query: { search_query: params.q } };
       }
 

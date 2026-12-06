@@ -59,7 +59,7 @@ export function addKey(path, key, value) {
 
 export function removeKeyAt(path, key, index) {
   const list = getKeyList(path, key);
-  if (index < 0 || index >= list.length) return list;
+  if (!Number.isInteger(index) || index < 0 || index >= list.length) return list;
   list.splice(index, 1);
   upsertEnvVar(path, key, list.join(","));
   return list;

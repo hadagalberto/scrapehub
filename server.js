@@ -1,8 +1,8 @@
 // Dashboard web: monitoramento de quota/uso e edicao de config em tempo real.
 import dotenv from "dotenv";
 import express from "express";
-import { writeFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
+import { realpathSync, writeFileSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join } from "node:path";
 import { loadConfig, CONFIG_PATH } from "./config.js";
 import { GatewayStore } from "./gateway/store.js";
@@ -19,7 +19,7 @@ const router = new Router();
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.DASHBOARD_PORT || 4545;
 
-const app = express();
+export const app = express();
 app.use(express.json());
 app.use(express.static(join(__dirname, "public")));
 
@@ -93,7 +93,7 @@ app.post("/api/keys", (req, res) => {
   if (!envVar || !ALL_ENV_VARS.has(envVar)) {
     return res.status(400).json({ error: `envVar invalido: ${envVar}` });
   }
-  if (!value || !value.trim()) {
+  if (typeof value !== "string" || !value.trim()) {
     return res.status(400).json({ error: "value vazio" });
   }
   const list = addKey(USER_ENV_PATH, envVar, value.trim());
@@ -103,10 +103,10 @@ app.post("/api/keys", (req, res) => {
 
 app.delete("/api/keys/:envVar/:index", (req, res) => {
   const { envVar } = req.params;
-  const index = Number(req.params.index);
   if (!ALL_ENV_VARS.has(envVar)) {
     return res.status(400).json({ error: `envVar invalido: ${envVar}` });
   }
+  const index = /^\d+$/.test(req.params.index) ? Number(req.params.index) : NaN;
   const list = removeKeyAt(USER_ENV_PATH, envVar, index);
   process.env[envVar] = list.join(",");
   res.json({ ok: true, count: list.length });
@@ -125,7 +125,7 @@ app.post("/api/providers/:name/toggle", (req, res) => {
   const cfg = loadConfig();
   const provider = cfg.providers.find((p) => p.name === req.params.name);
   if (!provider) return res.status(404).json({ error: "provider nao encontrado" });
-  provider.enabled = req.body.enabled ?? !provider.enabled;
+  provider.enabled = req.body?.enabled ?? !provider.enabled;
   writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
   res.json({ ok: true, enabled: provider.enabled });
 });
@@ -209,6 +209,8 @@ app.post("/api/search", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Dashboard rodando em http://localhost:${PORT}`);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
+  app.listen(PORT, () => {
+    console.log(`Dashboard rodando em http://localhost:${PORT}`);
+  });
+}

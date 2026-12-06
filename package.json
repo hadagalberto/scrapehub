@@ -24,7 +24,9 @@
   },
   "scripts": {
     "start": "node main.js",
-    "dashboard": "node bin/scrapehub.js"
+    "dashboard": "node bin/scrapehub.js",
+    "build": "node scripts/check-syntax.js",
+    "test": "node --test test"
   },
   "keywords": [
     "scraping",

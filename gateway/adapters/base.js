@@ -43,7 +43,7 @@ export class BaseAdapter {
     return new ProviderError(`http ${status}: ${text.slice(0, 200)}`, { retryNextKey: exhausted, status });
   }
 
-  async _fetchRaw(url, { headers = {}, query = {}, timeoutMs = 25000 } = {}) {
+  async _fetchRaw(url, { headers = {}, query = {}, timeoutMs = 25000 } = {}, readBody = (resp) => resp) {
     const fullUrl = new URL(url);
     for (const [k, v] of Object.entries(query)) {
       if (v !== undefined && v !== null) fullUrl.searchParams.set(k, v);
@@ -54,26 +54,26 @@ export class BaseAdapter {
     let resp;
     try {
       resp = await fetch(fullUrl, { headers, signal: controller.signal });
+      if (resp.status >= 400) {
+        const text = await resp.text();
+        throw this._classifyHttpError(resp.status, text);
+      }
+      return await readBody(resp);
     } catch (e) {
-      throw new ProviderError(`erro de rede: ${e.message}`);
+      if (!resp || controller.signal.aborted) {
+        throw new ProviderError(`erro de rede: ${e.message}`);
+      }
+      throw e;
     } finally {
       clearTimeout(timer);
     }
-
-    if (resp.status >= 400) {
-      const text = await resp.text();
-      throw this._classifyHttpError(resp.status, text);
-    }
-    return resp;
   }
 
   async _get(url, opts) {
-    const resp = await this._fetchRaw(url, opts);
-    return resp.json();
+    return this._fetchRaw(url, opts, (resp) => resp.json());
   }
 
   async _getText(url, opts) {
-    const resp = await this._fetchRaw(url, opts);
-    return resp.text();
+    return this._fetchRaw(url, opts, (resp) => resp.text());
   }
 }

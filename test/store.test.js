@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import { test } from "node:test";
+import { GatewayStore } from "../gateway/store.js";
+import { tempDir, writeJson } from "../test-support/fixtures.js";
+
+test("quota persists across instances, separates periods and resets by API", () => {
+  const path = join(tempDir(), "data", "store.json");
+  const store = new GatewayStore(path);
+  // Historical periods stay on disk but never count toward today's or this month's quota.
+  writeJson(path, { usage: { "alpha:1999-01": 6, "alpha:1999-01-01": 8 }, cache: {}, logs: [] });
+  assert.equal(store.getUsage("alpha", "daily"), 0);
+  assert.equal(store.getUsage("alpha", "monthly"), 0);
+  store.incrementUsage("alpha", "daily");
+  store.incrementUsage("alpha", "daily");
+  store.incrementUsage("alpha", "monthly");
+  store.incrementUsage("alpha-other", "daily");
+
+  const reopened = new GatewayStore(path);
+  assert.equal(reopened.getUsage("alpha", "daily"), 2);
+  assert.equal(reopened.getUsage("alpha", "monthly"), 1);
+  assert.equal(reopened.raw().usage["alpha:1999-01"], 6);
+  reopened.resetUsage("alpha");
+  assert.equal(reopened.getUsage("alpha", "daily"), 0);
+  assert.equal(reopened.getUsage("alpha", "monthly"), 0);
+  assert.equal(reopened.raw().usage["alpha:1999-01"], undefined);
+  assert.equal(reopened.getUsage("alpha-other", "daily"), 1);
+  reopened.resetAllUsage();
+  assert.deepEqual(store.raw().usage, {});
+});
+
+test("cache key ignores nested object insertion order but distinguishes values and array order", () => {
+  // Spell out the alphabetized JSON independently. Arrays preserve their original order.
+  const canonical = '{"engine":"web","params":{"filters":[{"a":1,"b":2},"all"],"q":"demo"},"provider":"alpha"}';
+  const expected = createHash("sha256").update(canonical).digest("hex");
+  assert.equal(GatewayStore.cacheKey("web", "alpha", { q: "demo", filters: [{ b: 2, a: 1 }, "all"] }), expected);
+  assert.equal(GatewayStore.cacheKey("web", "alpha", { filters: [{ a: 1, b: 2 }, "all"], q: "demo" }), expected);
+  assert.notEqual(GatewayStore.cacheKey("web", "alpha", { q: "demo", filters: [{ a: 1, b: 3 }, "all"] }), expected);
+  assert.notEqual(GatewayStore.cacheKey("web", "alpha", { q: "demo", filters: ["all", { a: 1, b: 2 }] }), expected);
+  assert.notEqual(GatewayStore.cacheKey("web", "beta", { q: "demo", filters: [{ a: 1, b: 2 }, "all"] }), expected);
+});
+
+test("cache distinguishes an empty result from a miss and expires by TTL", (t) => {
+  let now = 100_000;
+  const realNow = Date.now;
+  Date.now = () => now;
+  t.after(() => { Date.now = realNow; });
+  const path = join(tempDir(), "store.json");
+  const store = new GatewayStore(path);
+  assert.equal(store.getCached("missing", 10), null);
+  store.setCached("empty-results", "alpha", []);
+  const reopened = new GatewayStore(path);
+
+  // The saved value is still fresh at nine seconds and stale after eleven.
+  now = 109_000;
+  assert.deepEqual(reopened.getCached("empty-results", 10), []);
+  now = 111_000;
+  assert.equal(reopened.getCached("empty-results", 10), null);
+  assert.deepEqual(reopened.getCached("empty-results", 12), []);
+  reopened.clearCache();
+  assert.equal(store.getCached("empty-results", 12), null);
+});
+
+test("request history reads legacy stores and keeps the newest 300 entries", () => {
+  const path = join(tempDir(), "store.json");
+  writeJson(path, { usage: {}, cache: {} });
+  const store = new GatewayStore(path);
+  assert.deepEqual(store.getLogs(), []);
+  store.logRequest({ query: "first", ok: false });
+  assert.equal(store.getLogs(1)[0].query, "first");
+
+  writeJson(path, { usage: {}, cache: {}, logs: Array.from({ length: 300 }, (_, i) => ({ query: `older-${i}` })) });
+  store.logRequest({ query: "latest", ok: true });
+  // Inserting at the front evicts entry 299 and retains entries 0 through 298.
+  const logs = new GatewayStore(path).getLogs(400);
+  assert.equal(logs.length, 300);
+  assert.deepEqual(logs.slice(0, 2).map(({ query }) => query), ["latest", "older-0"]);
+  assert.equal(logs.at(-1).query, "older-298");
+  assert.equal(store.getLogs().length, 50);
+});

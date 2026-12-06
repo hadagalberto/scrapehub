@@ -36,6 +36,23 @@ npm run dashboard
 
 Dashboard em `http://localhost:4545`.
 
+### Rodando os testes
+
+Use Node.js 26, a versão usada no CI.
+
+```bash
+npm ci
+npm run build
+npm test
+```
+
+O build valida a sintaxe dos arquivos JavaScript distribuídos. Os testes usam
+respostas simuladas, um servidor HTTP local e transporte MCP em memória. Após
+instalar as dependências, a suíte roda sem internet ou chaves de API. Os dados
+de teste ficam em diretórios temporários dentro do checkout.
+
+[Arquitetura do projeto](docs/ARCHITECTURE.md)
+
 ## Dashboard
 
 - **Overview** — stats das ultimas 24h + tabela de providers com uso em tempo real
