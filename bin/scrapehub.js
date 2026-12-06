@@ -3,10 +3,8 @@
 // que na primeira vez cria ~/.scrapehub (config + .env) e sobe o dashboard,
 // abrindo no navegador — igual ao fluxo `npm install -g omniroute && omniroute`.
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, copyFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import {
-  PACKAGE_ROOT,
   USER_DIR,
   USER_ENV_PATH,
   USER_CONFIG_PATH,
@@ -22,56 +20,36 @@ function bootstrapUserDir() {
     copyFileSync(DEFAULT_CONFIG_PATH, USER_CONFIG_PATH);
   }
   if (!existsSync(USER_ENV_PATH)) {
-    copyFileSync(ENV_EXAMPLE_PATH, USER_ENV_PATH);
+    try {
+      writeFileSync(USER_ENV_PATH, readFileSync(ENV_EXAMPLE_PATH), { flag: "wx", mode: 0o600 });
+    } catch (error) {
+      if (error.code === "EEXIST") return;
+      throw error;
+    }
     console.log(`Primeira vez rodando — configuracao criada em ${USER_DIR}`);
     console.log("Cole suas chaves de API pela tela de Configuracoes do dashboard.");
   }
 }
 
 function openBrowser(url) {
-  const platform = process.platform;
-  if (platform === "win32") {
-    spawn("cmd", ["/c", "start", "", url], { stdio: "ignore", detached: true }).unref();
-    return;
-  }
-  const cmd = platform === "darwin" ? "open" : "xdg-open";
-  spawn(cmd, [url], { stdio: "ignore", detached: true }).unref();
-}
-
-function runMcp() {
-  // delega pro bin/mcp.js — stdio precisa ficar limpo (so protocolo MCP),
-  // nao pode ter console.log de bootstrap misturado no stdout
-  const child = spawn(process.execPath, [join(PACKAGE_ROOT, "bin", "mcp.js")], {
-    cwd: PACKAGE_ROOT,
-    stdio: "inherit",
-    env: process.env,
+  const windows = process.platform === "win32";
+  const cmd = windows ? "cmd.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+  const args = windows ? ["/d", "/c", "start", "", url] : [url];
+  const child = spawn(cmd, args, {
+    stdio: "ignore", detached: true, windowsHide: true, timeout: 5000,
   });
-  child.on("exit", (code) => process.exit(code ?? 0));
+  child.on("error", () => console.error(`Abra o dashboard em ${url}`));
+  child.unref();
 }
 
-function runDashboard() {
+async function main() {
+  if (process.argv[2] === "mcp") return import("./mcp.js");
   bootstrapUserDir();
-
-  const port = process.env.DASHBOARD_PORT || 4545;
-  const url = `http://localhost:${port}`;
-
-  const child = spawn(process.execPath, [join(PACKAGE_ROOT, "server.js")], {
-    cwd: PACKAGE_ROOT,
-    stdio: "inherit",
-    env: process.env,
-  });
-
-  setTimeout(() => openBrowser(url), 800);
-
-  child.on("exit", (code) => process.exit(code ?? 0));
-  process.on("SIGINT", () => child.kill("SIGINT"));
-  process.on("SIGTERM", () => child.kill("SIGTERM"));
+  const { listenDashboard } = await import("../server.js");
+  listenDashboard(openBrowser);
 }
 
-function main() {
-  const sub = process.argv[2];
-  if (sub === "mcp") return runMcp();
-  runDashboard();
-}
-
-main();
+main().catch((error) => {
+  console.error(`Erro ao iniciar dashboard: ${error.message}`);
+  process.exitCode = 1;
+});
