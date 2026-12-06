@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { beforeEach, test } from "node:test";
 import { fakeFetch, jsonResponse, useTestHome, writeJson } from "../test-support/fixtures.js";
@@ -97,6 +100,16 @@ test("cache bypass performs a new search without replacing the cached response",
   assert.equal(router.store.getUsage("serpapi", "monthly"), 2);
 });
 
+test("programmatic routing rejects invalid objects and engine types before trying providers", async (t) => {
+  configure([primary]);
+  const requests = fakeFetch(t, () => assert.fail("Invalid client inputs must not reach the provider"));
+  // The client accepts an engine name and an options object.
+  const router = new Router();
+  await assert.rejects(router.search("serp", null), { status: 400 });
+  await assert.rejects(router.search(Symbol("serp"), { q: "demo" }), { status: 400 });
+  assert.equal(requests.length, 0);
+});
+
 test("failed routing reports missing keys and quota exhaustion without a network request", async (t) => {
   configure([{ ...primary, monthlyQuota: 0 }, backup]);
   delete process.env.BRAVE_API_KEY;
@@ -121,4 +134,158 @@ test("the same router sees provider changes on disk", async (t) => {
   configure([primary]);
   assert.deepEqual(await router.search("serp", { q: "demo" }), { provider: "primary", cached: false, results: [] });
   assert.equal(requests.length, 1);
+});
+
+test("overlapping searches cannot both spend the last shared quota slot", { timeout: 3000 }, async (t) => {
+  configure([{ ...primary, monthlyQuota: 1 }, { ...primary, name: "web-primary", engine: "web", monthlyQuota: 1 }, backup]);
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  const requests = fakeFetch(t, ({ url }) => url.hostname === "serpapi.com" ? pending : jsonResponse({ web: { results: [] } }));
+  const first = new Router().search("web", { q: "first" });
+  try {
+    // The first outbound request already reserved the only SerpApi slot, so SERP must fall back to Brave.
+    assert.deepEqual(await new Router().search("serp", { q: "second" }), { provider: "backup", cached: false, results: [] });
+    assert.deepEqual(requests.map(({ url }) => url.hostname), ["serpapi.com", "api.search.brave.com"]);
+  } finally {
+    finish(jsonResponse({ organic_results: [] }));
+    await first;
+  }
+  assert.equal(new Router().store.getUsage("serpapi", "monthly"), 1);
+});
+
+test("concurrent rate-limit retries use distinct keys per search", { timeout: 3000 }, async (t) => {
+  configure([primary]);
+  process.env.SERPAPI_API_KEY = "dummy-rotate-one,dummy-rotate-two";
+  let resolveFirst;
+  let resolveSecond;
+  const firstResponse = new Promise((resolve) => { resolveFirst = resolve; });
+  const secondResponse = new Promise((resolve) => { resolveSecond = resolve; });
+  const requests = fakeFetch(t, ({ url }) => {
+    const q = url.searchParams.get("q");
+    const matches = requests.filter(({ url: requestUrl }) => requestUrl.searchParams.get("q") === q);
+    if (matches.length === 1) return q === "one" ? firstResponse : secondResponse;
+    if (matches[0].url.searchParams.get("api_key") === url.searchParams.get("api_key")) {
+      return new Response("rate limited", { status: 429 });
+    }
+    return jsonResponse({ organic_results: [] });
+  });
+  const router = new Router();
+  const searches = Promise.all([router.search("serp", { q: "one" }), router.search("serp", { q: "two" })]);
+  // A 429 (RFC 6585 §4) for each first attempt must send each search to its other key.
+  resolveFirst(new Response("rate limited", { status: 429 }));
+  resolveSecond(new Response("rate limited", { status: 429 }));
+  await searches;
+  for (const query of ["one", "two"]) {
+    assert.deepEqual(new Set(requests.filter(({ url }) => url.searchParams.get("q") === query)
+      .map(({ url }) => url.searchParams.get("api_key"))), new Set(["dummy-rotate-one", "dummy-rotate-two"]));
+  }
+});
+
+test("cancellation stops fallback and releases quota for the next request", { timeout: 3000 }, async (t) => {
+  configure([{ ...primary, monthlyQuota: 1 }, backup]);
+  const controller = new AbortController();
+  const requests = fakeFetch(t, ({ url, signal }) => {
+    if (url.searchParams.get("q") !== "cancel") return jsonResponse({ organic_results: [] });
+    return new Response(new ReadableStream({
+      start(stream) {
+        signal.addEventListener("abort", () => stream.error(signal.reason), { once: true });
+      },
+    }));
+  });
+  const router = new Router();
+  const attempt = router.search("serp", { q: "cancel" }, controller.signal);
+  controller.abort();
+  // Cancelled work should neither turn into another upstream call nor count as a completed search.
+  await assert.rejects(attempt, /busca cancelada/);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(router.store.getLogs(), []);
+  assert.deepEqual(await router.search("serp", { q: "try again" }), { provider: "primary", cached: false, results: [] });
+});
+
+test("a request crossing midnight consumes quota in the period where it started", async (t) => {
+  configure([{ ...primary, monthlyQuota: 1 }]);
+  const RealDate = Date;
+  let now = new RealDate(2026, 11, 31, 23, 59, 59).getTime();
+  class FixtureDate extends RealDate {
+    constructor() { super(now); }
+    static now() { return now; }
+  }
+  globalThis.Date = FixtureDate;
+  t.after(() => { globalThis.Date = RealDate; });
+  fakeFetch(t, () => {
+    now = new RealDate(2027, 0, 1, 0, 0, 1).getTime();
+    return jsonResponse({ organic_results: [] });
+  });
+  const router = new Router();
+  await router.search("serp", { q: "old period" });
+  // The search was admitted against December's quota. January's full allowance is still available.
+  assert.deepEqual(router.store.raw().usage, { "serpapi:2026-12": 1 });
+  await router.search("serp", { q: "new period" });
+  assert.deepEqual(router.store.raw().usage, { "serpapi:2026-12": 1, "serpapi:2027-01": 1 });
+});
+
+test("new cache writes reclaim expired entries without removing fresh legacy entries", async (t) => {
+  configure([primary], 120);
+  const router = new Router();
+  const live = { response: [], createdAt: Date.now(), provider: "legacy" };
+  writeJson(router.store.filePath, {
+    usage: {},
+    cache: { live, expired: { ...live, createdAt: live.createdAt - 121_000 } },
+    logs: [],
+  });
+  fakeFetch(t, () => jsonResponse({ organic_results: [hit] }));
+  await router.search("serp", { q: "new" });
+  // The documented TTL is 120 s. A 121 s entry has expired and a new entry fits beside the live one.
+  const { cache } = router.store.raw();
+  assert.deepEqual(cache.live, live);
+  assert.equal(Object.hasOwn(cache, "expired"), false);
+  assert.equal(Object.keys(cache).length, 2);
+});
+
+test("a CLI process sees quota held by another process sharing the store", { timeout: 6000 }, async (t) => {
+  configure([{ ...primary, monthlyQuota: 1 }]);
+  let finish;
+  const pending = new Promise((resolve) => { finish = resolve; });
+  fakeFetch(t, () => pending);
+  const router = new Router();
+  const active = router.search("serp", { q: "first request" });
+  try {
+    const env = { ...process.env };
+    delete env.SERPAPI_API_KEY;
+    delete env.NODE_OPTIONS;
+    const entry = fileURLToPath(new URL("../main.js", import.meta.url));
+    const result = spawnSync(process.execPath, [entry, "serp", "second request"], {
+      env, timeout: 3000, maxBuffer: 16 * 1024, encoding: "utf8", windowsHide: true,
+    });
+    // Sharing a store means the other process checks a pending reservation before looking for a key.
+    assert.ifError(result.error);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /quota esgotada \(1\/1\)/);
+  } finally {
+    finish(jsonResponse({ organic_results: [] }));
+    await active;
+  }
+  assert.equal(router.store.getUsage("serpapi", "monthly"), 1);
+  assert.equal(existsSync(router.store.filePath + ".pending"), false);
+  assert.equal(existsSync(router.store.filePath + ".lock"), false);
+});
+
+test("cache evicts the oldest entries when fresh data exceeds its byte budget", async (t) => {
+  configure([primary], 120);
+  const router = new Router();
+  const now = Date.now();
+  const oldPayload = ["x".repeat(6 * 1024 * 1024)];
+  writeJson(router.store.filePath, {
+    usage: {}, logs: [],
+    cache: Object.fromEntries([["oldest", 3000], ["middle", 2000], ["newest", 1000]]
+      .map(([key, age]) => [key, { createdAt: now - age, provider: "legacy", response: oldPayload }])),
+  });
+  fakeFetch(t, () => jsonResponse({ organic_results: [] }));
+  await router.search("serp", { q: "cache budget" });
+  const { cache } = router.store.raw();
+  // Three 6 MiB entries exceed 16 MiB. Two recent legacy entries plus the small new result fit.
+  assert.equal(Object.hasOwn(cache, "oldest"), false);
+  assert.ok(Object.hasOwn(cache, "middle"));
+  assert.ok(Object.hasOwn(cache, "newest"));
+  assert.equal(Object.keys(cache).length, 3);
 });

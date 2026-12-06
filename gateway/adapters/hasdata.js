@@ -8,11 +8,12 @@ const BASE_URL = "https://api.hasdata.com/scrape";
 export class HasDataAdapter extends BaseAdapter {
   apiKeyEnv = "HASDATA_API_KEY";
 
-  async search(engine, params) {
-    const key = this._requireKey();
+  async search(engine, params, key, signal) {
+    key ??= this._requireKey();
     const { path, query } = this._resolveRequest(engine, params);
 
     const data = await this._get(BASE_URL + path, {
+      signal,
       headers: { "x-api-key": key },
       query,
     });
@@ -130,7 +131,7 @@ export class HasDataAdapter extends BaseAdapter {
           const c = data.channel;
           return [{
             title: data.title,
-            url: `https://www.youtube.com/watch?v=${data.videoId ?? params.v}`,
+            url: `https://www.youtube.com/watch?v=${encodeURIComponent(data.videoId ?? params.v)}`,
             snippet: `${data.views ?? "?"} · ${data.likes ?? "?"} likes${c ? ` · ${c.name}` : ""}`,
             extra: data,
           }];
@@ -167,9 +168,11 @@ export class HasDataAdapter extends BaseAdapter {
         // testado ao vivo contra allbirds.com (loja shopify real) — shape
         // bate com o /products.json padrao do proprio Shopify
         const items = data.products || [];
+        const shop = new URL(params.url);
+        const basePath = shop.pathname.replace(/\/$/, "");
         return items.map((item) => ({
           title: item.title,
-          url: item.handle ? `${params.url.replace(/\/$/, "")}/products/${item.handle}` : null,
+          url: item.handle ? `${shop.origin}${basePath}/products/${encodeURIComponent(item.handle)}` : null,
           snippet: item.vendor,
           extra: item,
         }));

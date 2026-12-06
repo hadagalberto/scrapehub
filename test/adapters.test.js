@@ -98,7 +98,8 @@ test("Outscraper flattens Maps batches without losing entries or order", async (
   ]);
   const [{ url, headers }] = requests;
   assert.equal(url.pathname, "/maps/search-v3");
-  assert.deepEqual(Object.fromEntries(url.searchParams), { query: "sample cafe, Demo City", limit: "3" });
+  // Outscraper requires async=false to wait for Maps results. https://app.outscraper.com/api-docs
+  assert.deepEqual(Object.fromEntries(url.searchParams), { query: "sample cafe, Demo City", limit: "3", async: "false" });
   assert.equal(headers.get("x-api-key"), "dummy-outscraper");
 });
 
@@ -270,4 +271,106 @@ test("the provider timeout covers reading the body after headers arrive", { time
     assert.match(error.message, /^erro de rede:/);
     return true;
   });
+});
+
+test("provider redirects stay on the original origin", async (t) => {
+  const adapter = new BaseAdapter();
+  const requests = fakeFetch(t, ({ url, redirect }) => {
+    if (url.pathname === "/start") {
+      return Response.redirect(new URL("/same-origin", url), 302);
+    }
+    if (url.pathname === "/same-origin") return jsonResponse({ ok: true });
+    // Fetch must inspect a Location without forwarding custom credentials.
+    // https://fetch.spec.whatwg.org/#http-redirect-fetch
+    assert.equal(redirect, "manual");
+    return Response.redirect("https://outside.example.test/", 302);
+  });
+  const opts = { headers: { "x-api-key": "dummy-" + "redirect-key" } };
+  assert.deepEqual(await adapter._get(site + "start", opts), { ok: true });
+  await assert.rejects(adapter._get(site + "other", opts), /redirecionamento invalido/);
+  assert.deepEqual(requests.map(({ url }) => url.href), [
+    site + "start", site + "same-origin", site + "other",
+  ]);
+});
+
+test("provider text is decoded across chunks and oversized response streams are cancelled", async (t) => {
+  let cancelled = false;
+  const requests = fakeFetch(t, ({ url }) => {
+    if (url.pathname === "/valid") {
+      // U+00E9 is C3 A9 in UTF-8 (RFC 3629), even when split between chunks.
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(Uint8Array.of(0xc3));
+          controller.enqueue(Uint8Array.of(0xa9));
+          controller.close();
+        },
+      }));
+    }
+    const chunk = new Uint8Array(1024 * 1024);
+    let sent = 0;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (sent++ === 6) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel() { cancelled = true; },
+    }));
+  });
+  const adapter = new BaseAdapter();
+  assert.equal(await adapter._getText(site + "valid"), "é");
+  await assert.rejects(adapter._getText(site + "large"), /tamanho maximo/);
+  assert.equal(cancelled, true);
+  assert.equal(requests.length, 2);
+});
+
+test("malformed upstream JSON does not include the input in diagnostics", async (t) => {
+  const adapter = new BaseAdapter();
+  let body = "fixture credential fragment";
+  fakeFetch(t, () => new Response(body));
+  // An invalid JSON response is an upstream failure. Parser context may contain arbitrary body data.
+  await assert.rejects(adapter._get(site), { constructor: ProviderError, message: "resposta invalida do provider" });
+  // The structured endpoints return result objects. An array or null does not contain a result envelope.
+  for (body of ["[]", "null"]) {
+    await assert.rejects(adapter._get(site), { constructor: ProviderError, message: "resposta JSON invalida do provider" });
+  }
+});
+
+test("Google CSE keeps configured credentials and one search-engine ID", async (t) => {
+  const adapter = adapterFor("google_cse");
+  process.env.GOOGLE_CSE_CX = "dummy-first-id,dummy-second-id";
+  const requests = fakeFetch(t, () => jsonResponse({ items: [] }));
+  await adapter.search("web", { q: "example", key: "external-value", cx: "external-id", num: 2 });
+  // Google defines key as the application credential and cx as a single Search Engine ID.
+  // https://developers.google.com/custom-search/v1/using_rest
+  assert.deepEqual(Object.fromEntries(requests[0].url.searchParams), {
+    q: "example", key: "dummy-google_cse", cx: "dummy-first-id", num: "2",
+  });
+});
+
+test("Outscraper pending work is not accepted as a successful empty result", async (t) => {
+  const adapter = adapterFor("outscraper");
+  const requests = fakeFetch(t, () => jsonResponse({ id: "fixture-job", status: "Pending" }, 202));
+  // The vendor's 202 response is a receipt for future results. https://app.outscraper.com/api-docs
+  await assert.rejects(adapter.search("maps", { q: "coffee", async: true }), /nao retornou resultados concluidos/);
+  assert.equal(requests[0].url.searchParams.get("async"), "false");
+});
+
+test("derived links keep marketplace, path segments and query parameters in their intended positions", async (t) => {
+  fakeFetch(t, ({ url }) => {
+    if (url.pathname.endsWith("/shopify/products")) {
+      return jsonResponse({ products: [{ title: "Fixture", handle: "demo?item" }] });
+    }
+    if (url.searchParams.get("engine") === "amazon_product") {
+      return jsonResponse({ product_result: { title: "Fixture" } });
+    }
+    return jsonResponse({ title: "Fixture" });
+  });
+  // RFC 3986 §2.2 treats ?, # and & as delimiters. When they are data they need percent encoding.
+  const [shop] = await adapterFor("hasdata").search("shopify", { url: site + "catalog/?view=all#top" });
+  assert.equal(shop.url, site + "catalog/products/demo%3Fitem");
+  const adapter = adapterFor("serpapi");
+  const [video] = await adapter.search("youtube", { v: "sample&fixture" });
+  assert.equal(video.url, "https://www.youtube.com/watch?v=sample%26fixture");
+  const [product] = await adapter.search("amazon", { asin: "B00DEMO123", domain: "www.amazon.com.br" });
+  assert.equal(product.url, "https://www.amazon.com.br/dp/B00DEMO123");
 });

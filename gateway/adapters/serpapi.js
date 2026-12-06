@@ -1,20 +1,24 @@
 // SerpApi — cobre quase todos os engines. Nomes de parametro confirmados
 // no schema oficial (MCP serpapi://engines/<engine>); shape de resposta
 // segue a doc publica, mas sem chave configurada pra validar ao vivo.
-import { BaseAdapter, ProviderError } from "./base.js";
+import { BaseAdapter, ProviderError, redactCredentials } from "./base.js";
 
 const BASE_URL = "https://serpapi.com/search";
 
 export class SerpApiAdapter extends BaseAdapter {
   apiKeyEnv = "SERPAPI_API_KEY";
 
-  async search(engine, params) {
-    const key = this._requireKey();
+  async search(engine, params, key, signal) {
+    key ??= this._requireKey();
     const { serpEngine, query } = this._resolve(engine, params);
     const data = await this._get(BASE_URL, {
+      signal,
       query: { engine: serpEngine, api_key: key, ...query },
     });
-    if (data.error) throw new ProviderError(`serpapi: ${data.error}`);
+    if (data.error) {
+      const detail = typeof data.error === "string" ? redactCredentials(data.error, [key]).slice(0, 200) : "erro do provider";
+      throw new ProviderError(`serpapi: ${detail}`);
+    }
     return this._normalize(engine, params, data);
   }
 
@@ -117,7 +121,7 @@ export class SerpApiAdapter extends BaseAdapter {
         if (mode === "video") {
           return [{
             title: data.title,
-            url: `https://www.youtube.com/watch?v=${params.v}`,
+            url: `https://www.youtube.com/watch?v=${encodeURIComponent(params.v)}`,
             snippet: `${data.views ?? "?"} views · ${data.likes ?? "?"} likes${data.channel?.name ? ` · ${data.channel.name}` : ""}`,
             extra: data,
           }];
@@ -135,7 +139,7 @@ export class SerpApiAdapter extends BaseAdapter {
           const p = data.product_result;
           return [{
             title: p.title,
-            url: p.link || `https://www.amazon.com/dp/${params.asin}`,
+            url: p.link || `https://www.${(params.domain || "amazon.com").replace(/^www\./i, "")}/dp/${encodeURIComponent(params.asin)}`,
             snippet: p.price?.raw ?? p.price ?? null,
             extra: p,
           }];

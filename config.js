@@ -12,9 +12,19 @@ function ensureUserConfig() {
 
 export function loadConfig() {
   ensureUserConfig();
-  return JSON.parse(readFileSync(USER_CONFIG_PATH, "utf-8"));
+  return JSON.parse(readFileSync(USER_CONFIG_PATH, "utf-8").replace(/^\uFEFF/, ""));
 }
 
 export const CONFIG_PATH = USER_CONFIG_PATH;
 
-export default loadConfig();
+function initialConfig() {
+  try {
+    return loadConfig();
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    // Keep the dashboard loadable so a valid PUT can repair the file without replacing it at startup.
+    return JSON.parse(readFileSync(DEFAULT_CONFIG_PATH, "utf8"));
+  }
+}
+
+export default initialConfig();

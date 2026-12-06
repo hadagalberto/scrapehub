@@ -71,3 +71,30 @@ test("MCP marks invalid arguments and routing errors as tool errors", async (t) 
   assert.equal(unavailable.content[0].text, "Erro: nenhum provider ativo para engine 'maps'");
   assert.equal(requests.length, 0);
 });
+
+test("MCP cancellation reaches an in-flight provider", { timeout: 3000 }, async (t) => {
+  const controller = new AbortController();
+  let started;
+  let stopped;
+  const providerStarted = new Promise((resolve) => { started = resolve; });
+  const providerStopped = new Promise((resolve) => { stopped = resolve; });
+  fakeFetch(t, ({ signal }) => new Response(new ReadableStream({
+    start(stream) {
+      signal.addEventListener("abort", () => {
+        stream.error(signal.reason);
+        stopped();
+      }, { once: true });
+      started();
+    },
+  })));
+  const request = client.callTool({
+    name: "scrapehub_search", arguments: { engine: "serp", q: "cancel fixture", useCache: false },
+  }, undefined, { ...requestOptions, signal: controller.signal });
+  const cancelled = assert.rejects(request);
+  await providerStarted;
+  // MCP cancellation requests tell the receiver to stop work for the matching request ID.
+  // https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/cancellation
+  controller.abort();
+  await cancelled;
+  await providerStopped;
+});

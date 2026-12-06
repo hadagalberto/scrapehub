@@ -32,6 +32,7 @@ export function fakeFetch(t, respond) {
       url: new URL(url),
       headers: new Headers(options?.headers),
       signal: options?.signal,
+      redirect: options?.redirect,
     };
     requests.push(request);
     return respond(request);

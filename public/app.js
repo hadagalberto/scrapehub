@@ -1,7 +1,13 @@
 // ---- helpers ----
 
+function escapeHtml(value) {
+  const entities = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+  return String(value).replace(/[&<>"']/g, (character) => entities[character]);
+}
+
 async function fetchJson(url, opts) {
   const res = await fetch(url, opts);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res.json();
 }
 
@@ -73,7 +79,13 @@ async function refreshShared() {
 }
 
 async function loadPage(page) {
-  await refreshShared();
+  try {
+    await refreshShared();
+  } catch {
+    document.getElementById("cache-info").textContent = "Falha ao carregar dados do dashboard.";
+    return;
+  }
+  if (page !== currentPage()) return;
   if (page === "overview") renderOverview();
   if (page === "playground") renderPlayground();
   if (page === "analytics") renderAnalytics();
@@ -85,7 +97,7 @@ async function loadPage(page) {
 
 function renderStatCards(container, cards) {
   container.innerHTML = cards
-    .map((c) => `<div class="stat-card"><div class="value">${c.value}</div><div class="label">${c.label}</div></div>`)
+    .map((c) => `<div class="stat-card"><div class="value">${escapeHtml(c.value)}</div><div class="label">${escapeHtml(c.label)}</div></div>`)
     .join("");
 }
 
@@ -100,14 +112,14 @@ function renderOverviewProviderRow(p) {
   if (!p.enabled) tr.className = "disabled-row";
   const quotaLabel = p.quota != null ? `${p.used}/${p.quota} (${p.period})` : `${p.used} (sem limite)`;
   tr.innerHTML = `
-    <td><button class="toggle ${p.enabled ? "on" : ""}" data-name="${p.name}"></button></td>
-    <td class="provider-name">${p.name}</td>
-    <td><span class="pill">${p.engine}</span></td>
-    <td><span class="pill">${p.api}</span></td>
+    <td><button class="toggle ${p.enabled ? "on" : ""}" data-name="${escapeHtml(p.name)}"></button></td>
+    <td class="provider-name">${escapeHtml(p.name)}</td>
+    <td><span class="pill">${escapeHtml(p.engine)}</span></td>
+    <td><span class="pill">${escapeHtml(p.api)}</span></td>
     <td>${keyPillFor(p.api)}</td>
     <td>
-      <div class="usage-bar"><div class="usage-fill ${usageClass(p.percent)}" style="width:${p.percent}%"></div></div>
-      <div class="usage-label">${quotaLabel}</div>
+      <div class="usage-bar"><div class="usage-fill ${usageClass(p.percent)}" style="width:${escapeHtml(p.percent)}%"></div></div>
+      <div class="usage-label">${escapeHtml(quotaLabel)}</div>
     </td>
   `;
   return tr;
@@ -131,7 +143,7 @@ document.getElementById("providers-body").addEventListener("click", async (e) =>
   if (!toggleBtn) return;
   const name = toggleBtn.dataset.name;
   const enabling = !toggleBtn.classList.contains("on");
-  await fetch(`/api/providers/${name}/toggle`, {
+  await fetch(`/api/providers/${encodeURIComponent(name)}/toggle`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ enabled: enabling }),
@@ -154,7 +166,7 @@ const ENGINE_FIELDS = {
 
 function updatePlaygroundFields() {
   const engine = document.getElementById("pg-engine").value;
-  const cfg = ENGINE_FIELDS[engine] || ENGINE_FIELDS.maps;
+  const cfg = Object.hasOwn(ENGINE_FIELDS, engine) ? ENGINE_FIELDS[engine] : ENGINE_FIELDS.maps;
   const queryLabel = document.getElementById("pg-query-label");
   const queryInput = document.getElementById("pg-query");
   const locationLabel = document.getElementById("pg-location-label");
@@ -166,19 +178,19 @@ function updatePlaygroundFields() {
 
 function renderPlayground() {
   const select = document.getElementById("pg-engine");
-  if (!select.dataset.loaded) {
-    select.innerHTML = cachedStats.availableEngines.map((e) => `<option value="${e}">${e}</option>`).join("");
-    select.dataset.loaded = "1";
-    select.addEventListener("change", updatePlaygroundFields);
-  }
+  const selected = select.value;
+  select.innerHTML = cachedStats.availableEngines.map((e) => `<option value="${escapeHtml(e)}">${escapeHtml(e)}</option>`).join("");
+  if (cachedStats.availableEngines.includes(selected)) select.value = selected;
   updatePlaygroundFields();
 }
+
+document.getElementById("pg-engine").addEventListener("change", updatePlaygroundFields);
 
 document.getElementById("playground-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const resultBox = document.getElementById("pg-result");
   const engine = document.getElementById("pg-engine").value;
-  const fieldCfg = ENGINE_FIELDS[engine] || ENGINE_FIELDS.maps;
+  const fieldCfg = Object.hasOwn(ENGINE_FIELDS, engine) ? ENGINE_FIELDS[engine] : ENGINE_FIELDS.maps;
   const queryValue = document.getElementById("pg-query").value;
   const location = document.getElementById("pg-location").value;
   const noCache = document.getElementById("pg-nocache").checked;
@@ -246,7 +258,7 @@ function renderAnalytics() {
         .map(
           ([engine, v]) => `
       <div class="engine-bar-row">
-        <span class="pill">${engine}</span>
+        <span class="pill">${escapeHtml(engine)}</span>
         <div class="engine-bar-track"><div class="engine-bar-fill" style="width:${(v.total / maxEngine) * 100}%"></div></div>
         <span class="muted">${v.total}</span>
       </div>
@@ -262,23 +274,23 @@ function renderLogRow(l) {
   const tr = document.createElement("tr");
   tr.innerHTML = `
     <td>${timeAgo(l.at)}</td>
-    <td><span class="pill">${l.engine}</span></td>
-    <td>${l.provider ?? "-"}</td>
-    <td>${l.query ?? "-"}</td>
+    <td><span class="pill">${escapeHtml(l.engine)}</span></td>
+    <td>${escapeHtml(l.provider ?? "-")}</td>
+    <td>${escapeHtml(l.query ?? "-")}</td>
     <td>${l.cached ? '<span class="pill ok">hit</span>' : '<span class="pill">miss</span>'}</td>
-    <td>${l.ok ? '<span class="pill ok">ok</span>' : `<span class="pill danger" title="${l.error ?? ""}">falhou</span>`}</td>
+    <td>${l.ok ? '<span class="pill ok">ok</span>' : `<span class="pill danger" title="${escapeHtml(l.error ?? "")}">falhou</span>`}</td>
   `;
   return tr;
 }
 
 function renderHistory() {
   const filterSelect = document.getElementById("history-filter");
-  if (!filterSelect.dataset.loaded) {
-    filterSelect.innerHTML =
-      '<option value="">Todos engines</option>' +
-      cachedStats.availableEngines.map((e) => `<option value="${e}">${e}</option>`).join("");
-    filterSelect.dataset.loaded = "1";
-  }
+  if (!cachedStats) return;
+  const selected = filterSelect.value;
+  filterSelect.innerHTML =
+    '<option value="">Todos engines</option>' +
+    cachedStats.availableEngines.map((e) => `<option value="${escapeHtml(e)}">${escapeHtml(e)}</option>`).join("");
+  if (cachedStats.availableEngines.includes(selected)) filterSelect.value = selected;
 
   const filter = filterSelect.value;
   const logs = filter ? cachedLogs.filter((l) => l.engine === filter) : cachedLogs;
@@ -301,8 +313,8 @@ function renderKeyField(f) {
     .map(
       (k) => `
     <div class="key-row">
-      <span class="key-masked">${k.masked}</span>
-      <button class="key-remove" data-remove-envvar="${f.envVar}" data-remove-index="${k.index}" title="Remover">✕</button>
+      <span class="key-masked">${escapeHtml(k.masked)}</span>
+      <button class="key-remove" data-remove-envvar="${escapeHtml(f.envVar)}" data-remove-index="${escapeHtml(k.index)}" title="Remover">✕</button>
     </div>
   `
     )
@@ -311,13 +323,13 @@ function renderKeyField(f) {
   return `
     <div class="key-field">
       <label>
-        ${f.label}
-        ${f.docsUrl ? `<a href="${f.docsUrl}" target="_blank" rel="noopener" class="docs-link">pegar chave ↗</a>` : ""}
+        ${escapeHtml(f.label)}
+        ${f.docsUrl ? `<a href="${escapeHtml(f.docsUrl)}" target="_blank" rel="noopener" class="docs-link">pegar chave ↗</a>` : ""}
       </label>
       ${rows || '<div class="key-row-empty muted">nenhuma chave cadastrada</div>'}
       <div class="key-field-row">
-        <input type="password" data-envvar="${f.envVar}" placeholder="colar nova chave" />
-        <button data-add="${f.envVar}">+ Adicionar</button>
+        <input type="password" data-envvar="${escapeHtml(f.envVar)}" placeholder="colar nova chave" />
+        <button data-add="${escapeHtml(f.envVar)}">+ Adicionar</button>
       </div>
     </div>
   `;
@@ -328,11 +340,11 @@ function renderKeyCard(k) {
   div.className = "key-card";
   const total = k.fields.reduce((sum, f) => sum + f.keys.length, 0);
   const statusPill = k.configured
-    ? `<span class="pill ok">${total} chave${total === 1 ? "" : "s"}</span>`
+    ? `<span class="pill ok">${total ? `${total} chave${total === 1 ? "" : "s"}` : "configurada"}</span>`
     : '<span class="pill danger">faltando</span>';
   div.innerHTML = `
     <div class="key-card-header">
-      <span class="api-name">${k.api}</span>
+      <span class="api-name">${escapeHtml(k.api)}</span>
       ${statusPill}
     </div>
     ${k.fields.map(renderKeyField).join("")}
@@ -344,14 +356,14 @@ function renderSettingsProviderRow(p) {
   const tr = document.createElement("tr");
   if (!p.enabled) tr.className = "disabled-row";
   tr.innerHTML = `
-    <td><button class="toggle ${p.enabled ? "on" : ""}" data-name="${p.name}"></button></td>
-    <td class="provider-name">${p.name}</td>
-    <td><span class="pill">${p.engine}</span></td>
-    <td><span class="pill">${p.api}</span></td>
-    <td><input class="priority-input" type="number" min="1" value="${p.priority}" data-field="priority" data-name="${p.name}" /></td>
-    <td><input class="quota-input" type="number" min="0" value="${p.quota ?? ""}" data-field="quota" data-name="${p.name}" /></td>
-    <td><span class="pill">${p.period}</span></td>
-    <td class="row-actions"><button data-reset="${p.name}">Zerar uso</button></td>
+    <td><button class="toggle ${p.enabled ? "on" : ""}" data-name="${escapeHtml(p.name)}"></button></td>
+    <td class="provider-name">${escapeHtml(p.name)}</td>
+    <td><span class="pill">${escapeHtml(p.engine)}</span></td>
+    <td><span class="pill">${escapeHtml(p.api)}</span></td>
+    <td><input class="priority-input" type="number" min="1" value="${escapeHtml(p.priority)}" data-field="priority" data-name="${escapeHtml(p.name)}" /></td>
+    <td><input class="quota-input" type="number" min="0" value="${escapeHtml(p.quota ?? "")}" data-field="quota" data-name="${escapeHtml(p.name)}" /></td>
+    <td><span class="pill">${escapeHtml(p.period)}</span></td>
+    <td class="row-actions"><button data-reset="${escapeHtml(p.name)}">Zerar uso</button></td>
   `;
   return tr;
 }
@@ -360,7 +372,7 @@ function renderFallbackCards() {
   const grid = document.getElementById("fallback-grid");
   grid.innerHTML = "";
 
-  const byEngine = {};
+  const byEngine = Object.create(null);
   for (const p of cachedStatus.providers) (byEngine[p.engine] ||= []).push(p);
 
   for (const [engine, list] of Object.entries(byEngine)) {
@@ -369,14 +381,14 @@ function renderFallbackCards() {
     card.className = "fallback-card";
     card.dataset.engine = engine;
     card.innerHTML =
-      `<h3>${engine}</h3>` +
+      `<h3>${escapeHtml(engine)}</h3>` +
       list
         .map((p, i) => {
           const key = keyPillFor(p.api);
           return `
-        <div class="fallback-row ${p.enabled ? "" : "disabled-row"}" data-name="${p.name}">
+        <div class="fallback-row ${p.enabled ? "" : "disabled-row"}" data-name="${escapeHtml(p.name)}">
           <span class="fallback-pos">${i + 1}</span>
-          <span class="fallback-name">${p.name}</span>
+          <span class="fallback-name">${escapeHtml(p.name)}</span>
           ${key}
           <button data-move="up" ${i === 0 ? "disabled" : ""} title="Subir">↑</button>
           <button data-move="down" ${i === list.length - 1 ? "disabled" : ""} title="Descer">↓</button>
@@ -436,7 +448,7 @@ document.getElementById("settings-providers-body").addEventListener("click", asy
   if (toggleBtn) {
     const name = toggleBtn.dataset.name;
     const enabling = !toggleBtn.classList.contains("on");
-    await fetch(`/api/providers/${name}/toggle`, {
+    await fetch(`/api/providers/${encodeURIComponent(name)}/toggle`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: enabling }),
@@ -446,7 +458,7 @@ document.getElementById("settings-providers-body").addEventListener("click", asy
   }
   const resetName = e.target.dataset.reset;
   if (resetName) {
-    await fetch(`/api/providers/${resetName}/reset-usage`, { method: "POST" });
+    await fetch(`/api/providers/${encodeURIComponent(resetName)}/reset-usage`, { method: "POST" });
     loadPage("settings");
   }
 });
@@ -489,7 +501,7 @@ document.getElementById("fallback-grid").addEventListener("click", async (e) => 
   const order = rows.map((r) => r.dataset.name);
   [order[idx], order[swapWith]] = [order[swapWith], order[idx]];
 
-  await fetch(`/api/engines/${card.dataset.engine}/order`, {
+  await fetch(`/api/engines/${encodeURIComponent(card.dataset.engine)}/order`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ order }),

@@ -9,7 +9,8 @@ import { fakeFetch, jsonResponse, useTestHome, writeJson } from "../test-support
 
 const home = useTestHome();
 writeFileSync(join(home, ".env"), "# Synthetic fixture\n");
-const { app } = await import("../server.js");
+const { app, listenDashboard } = await import("../server.js");
+const { dashboardPort } = await import("../gateway/dashboardPort.js");
 app.set("env", "test");
 const server = createServer(app);
 const configPath = join(home, "config.json");
@@ -36,7 +37,7 @@ beforeEach(() => {
   writeJson(storePath, { usage: {}, cache: {}, logs: [] });
 });
 
-function call(path, method = "GET", body) {
+function call(path, method = "GET", body, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const req = request({
@@ -45,9 +46,12 @@ function call(path, method = "GET", body) {
       path,
       method,
       agent: false,
-      headers: payload === undefined ? undefined : {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(payload),
+      headers: {
+        ...(payload === undefined ? {} : {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(payload),
+        }),
+        ...extraHeaders,
       },
       signal: AbortSignal.timeout(3000),
     }, (res) => {
@@ -187,4 +191,165 @@ test("REST key deletion ignores invalid indexes and removes the indexed key", as
   }
   assert.deepEqual(await call(`/api/keys/${envVar}/1`, "DELETE"), { status: 200, body: { ok: true, count: 1 } });
   assert.match(readFileSync(envPath, "utf8"), /^BRAVE_API_KEY=dummy-first$/m);
+});
+
+test("dashboard listener accepts numeric ports and binds to loopback", async (t) => {
+  const previous = process.env.DASHBOARD_PORT;
+  process.env.DASHBOARD_PORT = "0";
+  t.after(() => {
+    if (previous === undefined) delete process.env.DASHBOARD_PORT;
+    else process.env.DASHBOARD_PORT = previous;
+  });
+  // IANA port numbers are 16-bit. Port 0 asks Node to allocate a port.
+  assert.equal(dashboardPort("4545"), 4545);
+  for (const value of ["legacy-socket-name", "4550.invalid", "1e3", "-1", "65536"]) {
+    assert.throws(() => dashboardPort(value), /DASHBOARD_PORT/);
+  }
+  const listening = listenDashboard();
+  t.after(() => listening.close());
+  await once(listening, "listening", { signal: AbortSignal.timeout(3000) });
+  assert.equal(listening.address().address, "127.0.0.1");
+  assert.ok(listening.address().port > 0);
+});
+
+test("foreign origins and Host values cannot read or mutate the local dashboard", async () => {
+  const authority = `127.0.0.1:${server.address().port}`;
+  const path = "/api/providers/primary/toggle";
+  // Fetch Metadata distinguishes same-origin from same-site (including other local ports).
+  // https://www.w3.org/TR/fetch-metadata/#sec-fetch-site-header
+  for (const headers of [
+    { Origin: "https://foreign.example.test" },
+    { Origin: "null" },
+    { "Sec-Fetch-Site": "cross-site" },
+    { "Sec-Fetch-Site": "same-site" },
+    { Host: `foreign.example.test:${server.address().port}` },
+  ]) {
+    assert.equal((await call(path, "POST", undefined, headers)).status, 403);
+    assert.equal((await call("/api/keys", "GET", undefined, headers)).status, 403);
+  }
+  assert.equal((await call("/api/config")).body.providers[0].enabled, true);
+  assert.equal((await call(path, "POST", undefined, {
+    Host: authority, Origin: `http://${authority}`, "Sec-Fetch-Site": "same-origin",
+  })).status, 200);
+  assert.equal((await call("/api/config")).body.providers[0].enabled, false);
+});
+
+test("key input cannot add dotenv lines and short keys remain fully masked", async () => {
+  const path = join(home, ".env");
+  const envVar = "SCRAPINGBEE_API_KEY";
+  const original = readFileSync(path, "utf8");
+  // A key is a single entry in a comma-separated dotenv value.
+  for (const value of ["one\nSYNTHETIC_FIELD=two", "one\rSYNTHETIC_FIELD=two", "one\u0000two", "one,two"]) {
+    assert.equal((await call("/api/keys", "POST", { envVar, value })).status, 400);
+  }
+  assert.equal(readFileSync(path, "utf8"), original);
+  assert.equal((await call("/api/keys", "POST", { envVar, value: "xy" })).status, 200);
+  const keys = await call("/api/keys");
+  assert.deepEqual(keys.body.find(({ api }) => api === "scrapingbee").fields[0].keys, [{ index: 0, masked: "••••" }]);
+});
+
+test("invalid config changes do not poison later dashboard requests", async () => {
+  // Router and dashboard both need provider objects and numerical priority/quota values.
+  for (const body of [
+    { providers: [null] },
+    { providers: [{ ...primary, priority: "first" }] },
+    { providers: [{ ...primary, monthlyQuota: -1 }] },
+    { providers: [primary, primary] },
+    { ...config, cache: { ttlSeconds: "tomorrow" } },
+  ]) assert.equal((await call("/api/config", "PUT", body)).status, 400);
+  assert.equal((await call("/api/providers/primary/toggle", "POST", { enabled: "false" })).status, 400);
+  assert.equal((await call("/api/engines/serp/order", "PUT", { order: ["primary", "primary"] })).status, 400);
+  assert.deepEqual((await call("/api/config")).body, config);
+
+  const { enabled, ...withoutEnabled } = primary;
+  const legacy = { providers: [withoutEnabled], cache: {} };
+  assert.equal((await call("/api/config", "PUT", legacy)).status, 200);
+  assert.equal((await call("/api/status")).body.providers[0].enabled, true);
+  assert.equal((await call("/api/providers/primary/toggle", "POST")).body.enabled, false);
+});
+
+test("malformed searches fail before any provider access", async (t) => {
+  const requests = fakeFetch(t, () => assert.fail("Invalid input did not stop at the boundary"));
+  process.env.SERPAPI_API_KEY = "dummy-test-boundary";
+  // Search text and cache policy have documented types. URL targets use HTTP or HTTPS.
+  for (const input of [
+    { engine: [], q: "doc" }, { engine: "serp", q: " " }, { engine: "serp", q: [] },
+    { engine: "serp", q: "x".repeat(8193) }, { engine: "serp", q: "doc", useCache: "false" },
+    { engine: "fetch", url: "data:text/plain,example" },
+    { engine: "fetch", url: "https://fixture:pass@example.test/" },
+    { engine: "youtube", q: "doc", mode: "other" }, { engine: "amazon", asin: "B00DEMO123", domain: "example.test/path" },
+  ]) assert.equal((await call("/api/search", "POST", input)).status, 400);
+  assert.equal(requests.length, 0);
+  assert.deepEqual((await call("/api/logs?limit=0")).body, []);
+  assert.equal((await call("/api/logs?limit=-1")).status, 400);
+});
+
+test("upstream diagnostics and old history responses redact configured credentials", async (t) => {
+  const key = "synthetic search " + "credential+with#markers";
+  process.env.SERPAPI_API_KEY = key;
+  delete process.env.BRAVE_API_KEY;
+  fakeFetch(t, () => new Response(`upstream echoed ${key} and ${encodeURIComponent(key)}`, { status: 503 }));
+  // An upstream may echo the request URL or a decoded credential. Neither belongs in errors or history.
+  const reply = await call("/api/search", "POST", { engine: "serp", q: key });
+  assert.equal(reply.status, 502);
+  assert.match(reply.body.error, /upstream echoed \[redacted\] and \[redacted\]/);
+  const file = readFileSync(storePath, "utf8");
+  assert.equal(file.includes(key), false);
+  assert.equal(file.includes(encodeURIComponent(key)), false);
+  new GatewayStore(storePath).logRequest({ engine: "serp", query: key, error: encodeURIComponent(key) });
+  const [{ query, error }] = (await call("/api/logs?limit=1")).body;
+  assert.deepEqual({ query, error }, { query: "[redacted]", error: "[redacted]" });
+});
+
+test("stats count legacy engine names that collide with object properties", async () => {
+  new GatewayStore(storePath).logRequest({ engine: "__proto__", ok: true, cached: false });
+  const response = await call("/api/stats");
+  // Every engine string occupies its own bucket, including inherited Object names.
+  assert.equal(Object.hasOwn(response.body.byEngine, "__proto__"), true);
+  assert.deepEqual(response.body.byEngine["__proto__"], { total: 1, ok: 1, cached: 0 });
+});
+
+test("invalid key deletes preserve runtime credentials from the environment", async () => {
+  const envVar = "BING_API_KEY";
+  const synthetic = "dummy-" + "environment-only-bing";
+  process.env[envVar] = synthetic;
+  // Environment-only credentials have no editable slot in the dotenv file.
+  assert.deepEqual(await call(`/api/keys/${envVar}/0`, "DELETE"), { status: 200, body: { ok: true, count: 0 } });
+  assert.equal(process.env[envVar], synthetic);
+  const bing = (await call("/api/keys")).body.find(({ api }) => api === "bing");
+  assert.equal(bing.configured, true);
+  assert.deepEqual(bing.fields[0].keys, []);
+});
+
+test("closing the REST client aborts the pending upstream request", { timeout: 4000 }, async (t) => {
+  process.env.SERPAPI_API_KEY = "dummy-" + "http-cancel";
+  let notifyStarted;
+  let notifyStopped;
+  const started = new Promise((resolve) => { notifyStarted = resolve; });
+  const stopped = new Promise((resolve) => { notifyStopped = resolve; });
+  const requests = fakeFetch(t, ({ signal }) => new Response(new ReadableStream({
+    start(stream) {
+      signal.addEventListener("abort", () => {
+        stream.error(signal.reason);
+        notifyStopped();
+      }, { once: true });
+      notifyStarted();
+    },
+  })));
+  const payload = JSON.stringify({ engine: "serp", q: "disconnect", useCache: false });
+  const client = request({
+    hostname: "127.0.0.1", port: server.address().port, path: "/api/search", method: "POST", agent: false,
+    headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(payload) },
+    signal: AbortSignal.timeout(3000),
+  });
+  client.on("error", () => {});
+  t.after(() => client.destroy());
+  client.end(payload);
+  await started;
+  client.destroy();
+  // Once the HTTP connection is gone, fallback cannot deliver a result to that caller.
+  await stopped;
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(new GatewayStore(storePath).getLogs(), []);
 });

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Worker } from "node:worker_threads";
 import { GatewayStore } from "../gateway/store.js";
 import { tempDir, writeJson } from "../test-support/fixtures.js";
 
@@ -78,4 +80,33 @@ test("request history reads legacy stores and keeps the newest 300 entries", () 
   assert.deepEqual(logs.slice(0, 2).map(({ query }) => query), ["latest", "older-0"]);
   assert.equal(logs.at(-1).query, "older-298");
   assert.equal(store.getLogs().length, 50);
+});
+
+test("concurrent store writers retain both usage counters and keep the JSON readable", { timeout: 6000 }, async (t) => {
+  const path = join(tempDir(), "store.json");
+  const store = new GatewayStore(path);
+  store.setCached("fixture", "fixture", ["x".repeat(64 * 1024)]);
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  const moduleUrl = new URL("../gateway/store.js", import.meta.url).href;
+  const writers = ["alpha", "beta"].map((name) => new Worker(`
+    const { parentPort, workerData } = require("node:worker_threads");
+    (async () => {
+      const { GatewayStore } = await import(workerData.moduleUrl);
+      const store = new GatewayStore(workerData.path);
+      parentPort.postMessage("ready");
+      Atomics.wait(workerData.gate, 0, 0, 3000);
+      for (let i = 0; i < 16; i++) store.incrementUsage(workerData.name, "monthly");
+      parentPort.postMessage("done");
+    })().catch((error) => { throw error; });
+  `, { eval: true, workerData: { moduleUrl, path, gate, name } }));
+  t.after(() => Promise.all(writers.map((writer) => writer.terminate())));
+  await Promise.all(writers.map((writer) => once(writer, "message", { signal: AbortSignal.timeout(3000) })));
+  const finished = Promise.all(writers.map((writer) => once(writer, "message", { signal: AbortSignal.timeout(3000) })));
+  Atomics.store(gate, 0, 1);
+  Atomics.notify(gate, 0);
+  assert.deepEqual(await finished, [["done"], ["done"]]);
+  // Each writer submits 16 independent increments. No write can discard another writer's updates.
+  assert.equal(store.getUsage("alpha", "monthly"), 16);
+  assert.equal(store.getUsage("beta", "monthly"), 16);
+  assert.deepEqual(store.getCached("fixture", 120), ["x".repeat(64 * 1024)]);
 });

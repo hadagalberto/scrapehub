@@ -6,6 +6,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { Router } from "./router.js";
 import { loadConfig } from "../config.js";
+import { ProviderError } from "./adapters/base.js";
 
 const router = new Router();
 
@@ -41,13 +42,13 @@ export function createServer() {
       asin: z.string().optional().describe("ASIN do produto Amazon (amazon, busca produto especifico)"),
       useCache: z.boolean().optional().default(true).describe("Usa cache local se disponivel"),
     },
-    async ({ engine, useCache, ...rest }) => {
+    async ({ engine, useCache, ...rest }, { signal }) => {
       try {
         const params = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined));
-        const result = await router.search(engine, { useCache, ...params });
+        const result = await router.search(engine, { useCache, ...params }, signal);
         return textResult(result);
       } catch (e) {
-        return errorResult(e.message);
+        return errorResult(e instanceof ProviderError ? e.message : "erro interno do gateway");
       }
     }
   );

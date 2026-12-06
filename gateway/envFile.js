@@ -1,35 +1,42 @@
 // Le/escreve o .env preservando linhas existentes — usado pela tela de
 // configuracao de chaves do dashboard, pra nao precisar editar o arquivo na mao.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
+import dotenv from "dotenv";
+import { writeAtomically } from "./atomicFile.js";
 
 export function readEnvFile(path) {
   if (!existsSync(path)) return {};
-  const lines = readFileSync(path, "utf-8").split("\n");
-  const map = {};
-  for (const line of lines) {
-    const match = line.match(/^([A-Z0-9_]+)=(.*)$/);
-    if (match) map[match[1]] = match[2];
-  }
-  return map;
+  return dotenv.parse(readFileSync(path, "utf-8"));
 }
 
 export function upsertEnvVar(path, key, value) {
+  if (!/^[A-Z0-9_]+$/.test(key) || /[\x00-\x1f\x7f]/.test(value)) {
+    throw Object.assign(new Error("chave de configuracao invalida"), { status: 400 });
+  }
+  // Pick a literal form dotenv reads back verbatim, including keys containing #.
+  const assignment = [value, `'${value}'`, `"${value}"`, `\`${value}\``]
+    .map((literal) => `${key}=${literal}`)
+    .find((line) => dotenv.parse(line)[key] === value);
+  if (assignment === undefined) {
+    throw Object.assign(new Error("value nao pode ser representado no .env"), { status: 400 });
+  }
   mkdirSync(dirname(path), { recursive: true });
-  const lines = existsSync(path) ? readFileSync(path, "utf-8").split("\n") : [];
+  const source = existsSync(path) ? readFileSync(path, "utf-8") : "";
+  // Match dotenv assignment forms and consume quoted multiline values as a unit.
+  const entries = /^[ \t]*(?:export[ \t]+)?([\w.-]+)(?:[ \t]*=[ \t]*|:[ \t]+)(?:'(?:\\'|[^'])*'|"(?:\\"|[^"])*"|`(?:\\`|[^`])*`|[^\r\n]*)[^\r\n]*/gm;
   let found = false;
-  const next = lines.map((line) => {
-    if (line.startsWith(`${key}=`)) {
-      found = true;
-      return `${key}=${value}`;
-    }
-    return line;
+  let next = source.replace(entries, (line, name) => {
+    if (name !== key) return line;
+    found = true;
+    return assignment;
   });
   if (!found) {
-    if (next.length && next[next.length - 1].trim() !== "") next.push("");
-    next.push(`${key}=${value}`);
+    const newline = source.includes("\r\n") ? "\r\n" : "\n";
+    if (next && !next.endsWith("\n")) next += newline + newline;
+    next += assignment;
   }
-  writeFileSync(path, next.join("\n"));
+  writeAtomically(path, next, 0o600);
 }
 
 // Uma env var pode guardar varias chaves do mesmo provider, separadas por
@@ -52,6 +59,9 @@ export function getKeyList(path, key) {
 export function addKey(path, key, value) {
   const list = getKeyList(path, key);
   if (!value || list.includes(value)) return list;
+  if (value.includes(",")) {
+    throw Object.assign(new Error("value precisa conter uma unica chave"), { status: 400 });
+  }
   list.push(value);
   upsertEnvVar(path, key, list.join(","));
   return list;
