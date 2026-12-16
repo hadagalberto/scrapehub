@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        node-version: [20, 22]
+    env:
+      # Keep the user dir (config, .env, store) inside the runner's temp folder.
+      SCRAPEHUB_HOME: ${{ runner.temp }}/scrapehub-home
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: npm
+
+      - run: npm ci
+
+      - name: Syntax check every JS file
+        run: git ls-files '*.js' | xargs -n1 node --check
+
+      - name: config.default.json only references known adapters
+        run: |
+          node --input-type=module -e "
+          import { readFileSync } from 'node:fs';
+          import { ADAPTERS } from './gateway/adapters/index.js';
+          import { KEY_MAP } from './gateway/keyMap.js';
+          const cfg = JSON.parse(readFileSync('config.default.json', 'utf8'));
+          const bad = cfg.providers.filter((p) => !ADAPTERS[p.api] || !KEY_MAP[p.api]);
+          if (bad.length) { console.error('unknown api in providers:', bad.map((p) => p.name)); process.exit(1); }
+          console.log(cfg.providers.length + ' providers OK');
+          "
+
+      - name: MCP server starts and lists its tools
+        run: |
+          node --input-type=module -e "
+          import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+          import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+          const transport = new StdioClientTransport({ command: process.execPath, args: ['bin/mcp.js'], env: { ...process.env } });
+          const client = new Client({ name: 'ci', version: '0.0.0' });
+          await client.connect(transport);
+          const { tools } = await client.listTools();
+          console.log('tools:', tools.map((t) => t.name).join(', '));
+          await client.close();
+          if (!tools.some((t) => t.name === 'scrapehub_search')) process.exit(1);
+          "
