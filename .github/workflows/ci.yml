@@ -15,9 +15,6 @@ jobs:
     strategy:
       matrix:
         node-version: [20, 22]
-    env:
-      # Keep the user dir (config, .env, store) inside the runner's temp folder.
-      SCRAPEHUB_HOME: ${{ runner.temp }}/scrapehub-home
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,6 +26,9 @@ jobs:
           cache: npm
 
       - run: npm ci
+
+      # Keep the user dir (config, .env, store) inside the runner's temp folder.
+      - run: echo "SCRAPEHUB_HOME=$RUNNER_TEMP/scrapehub-home" >> "$GITHUB_ENV"
 
       - name: Syntax check every JS file
         run: git ls-files '*.js' | xargs -n1 node --check
