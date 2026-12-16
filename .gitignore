@@ -2,3 +2,4 @@
 gateway/data/
 node_modules/
 .claude/
+/.scrapehub-test-*/

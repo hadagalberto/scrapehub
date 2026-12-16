@@ -1,20 +1,24 @@
 // SerpApi — cobre quase todos os engines. Nomes de parametro confirmados
 // no schema oficial (MCP serpapi://engines/<engine>); shape de resposta
 // segue a doc publica, mas sem chave configurada pra validar ao vivo.
-import { BaseAdapter, ProviderError } from "./base.js";
+import { BaseAdapter, ProviderError, redactCredentials } from "./base.js";
 
 const BASE_URL = "https://serpapi.com/search";
 
 export class SerpApiAdapter extends BaseAdapter {
   apiKeyEnv = "SERPAPI_API_KEY";
 
-  async search(engine, params) {
-    const key = this._requireKey();
+  async search(engine, params, key, signal) {
+    key ??= this._requireKey();
     const { serpEngine, query } = this._resolve(engine, params);
     const data = await this._get(BASE_URL, {
+      signal,
       query: { engine: serpEngine, api_key: key, ...query },
     });
-    if (data.error) throw new ProviderError(`serpapi: ${data.error}`);
+    if (data.error) {
+      const detail = typeof data.error === "string" ? redactCredentials(data.error, [key]).slice(0, 200) : "erro do provider";
+      throw new ProviderError(`serpapi: ${detail}`);
+    }
     return this._normalize(engine, params, data);
   }
 
@@ -40,10 +44,15 @@ export class SerpApiAdapter extends BaseAdapter {
 
       case "youtube": {
         const mode = params.mode || (params.v ? "video" : params.channelId ? "channel" : "search");
-        if (mode === "video") return { serpEngine: "youtube_video", query: { v: params.v } };
+        if (mode === "video") {
+          if (!params.v) throw new ProviderError("serpapi youtube modo 'video' precisa de params.v");
+          return { serpEngine: "youtube_video", query: { v: params.v } };
+        }
         if (mode === "channel") {
+          if (!params.channelId) throw new ProviderError("serpapi youtube modo 'channel' precisa de params.channelId");
           return { serpEngine: "youtube_channel", query: { channel_id: String(params.channelId).replace(/^@/, ""), tab: params.tab } };
         }
+        if (!params.q) throw new ProviderError("serpapi youtube modo 'search' precisa de params.q");
         return { serpEngine: "youtube", query: { search_query: params.q } };
       }
 
@@ -112,7 +121,7 @@ export class SerpApiAdapter extends BaseAdapter {
         if (mode === "video") {
           return [{
             title: data.title,
-            url: `https://www.youtube.com/watch?v=${params.v}`,
+            url: `https://www.youtube.com/watch?v=${encodeURIComponent(params.v)}`,
             snippet: `${data.views ?? "?"} views · ${data.likes ?? "?"} likes${data.channel?.name ? ` · ${data.channel.name}` : ""}`,
             extra: data,
           }];
@@ -130,7 +139,7 @@ export class SerpApiAdapter extends BaseAdapter {
           const p = data.product_result;
           return [{
             title: p.title,
-            url: p.link || `https://www.amazon.com/dp/${params.asin}`,
+            url: p.link || `https://www.${(params.domain || "amazon.com").replace(/^www\./i, "")}/dp/${encodeURIComponent(params.asin)}`,
             snippet: p.price?.raw ?? p.price ?? null,
             extra: p,
           }];

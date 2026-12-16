@@ -81,6 +81,8 @@ html, body {
 h2 { font-size: 13px; margin: 0 0 14px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 
 .header-actions { display: flex; align-items: center; gap: 12px; }
+.action-error { color: var(--danger); }
+.action-error:empty { margin: 0; }
 
 .muted { color: var(--muted); font-size: 13px; }
 

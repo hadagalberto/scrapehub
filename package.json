@@ -24,7 +24,9 @@
   },
   "scripts": {
     "start": "node main.js",
-    "dashboard": "node bin/scrapehub.js"
+    "dashboard": "node bin/scrapehub.js",
+    "build": "node scripts/check-syntax.js",
+    "test": "node --test test"
   },
   "keywords": [
     "scraping",
@@ -45,9 +47,9 @@
     "url": "git+https://github.com/hadagalberto/scrapehub.git"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "dotenv": "^16.4.5",
     "express": "^5.2.1",
-    "zod": "^4.5.4"
+    "zod": "^4.6.6"
   }
 }

@@ -5,7 +5,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { Router } from "./router.js";
-import { loadConfig } from "../config.js";
+import { ConfigError, loadConfig } from "../config.js";
+import { ProviderError } from "./adapters/base.js";
 
 const router = new Router();
 
@@ -41,13 +42,13 @@ export function createServer() {
       asin: z.string().optional().describe("ASIN do produto Amazon (amazon, busca produto especifico)"),
       useCache: z.boolean().optional().default(true).describe("Usa cache local se disponivel"),
     },
-    async ({ engine, useCache, ...rest }) => {
+    async ({ engine, useCache, ...rest }, { signal }) => {
       try {
         const params = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined));
-        const result = await router.search(engine, { useCache, ...params });
+        const result = await router.search(engine, { useCache, ...params }, signal);
         return textResult(result);
       } catch (e) {
-        return errorResult(e.message);
+        return errorResult(e instanceof ProviderError || e instanceof ConfigError ? e.message : "erro interno do gateway");
       }
     }
   );
@@ -57,16 +58,20 @@ export function createServer() {
     "Lista os providers configurados no ScrapeHub, engine que cada um atende, e se esta ativo.",
     {},
     async () => {
-      const cfg = loadConfig();
-      return textResult(
-        cfg.providers.map((p) => ({
-          name: p.name,
-          engine: p.engine,
-          api: p.api,
-          enabled: p.enabled !== false,
-          priority: p.priority,
-        }))
-      );
+      try {
+        const cfg = loadConfig();
+        return textResult(
+          cfg.providers.map((p) => ({
+            name: p.name,
+            engine: p.engine,
+            api: p.api,
+            enabled: p.enabled !== false,
+            priority: p.priority,
+          }))
+        );
+      } catch (error) {
+        return errorResult(error instanceof ConfigError ? error.message : "erro interno do gateway");
+      }
     }
   );
 

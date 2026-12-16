@@ -7,8 +7,8 @@ import { BaseAdapter, ProviderError } from "./base.js";
 export class OutscraperAdapter extends BaseAdapter {
   apiKeyEnv = "OUTSCRAPER_API_KEY";
 
-  async search(engine, params) {
-    const key = this._requireKey();
+  async search(engine, params, key, signal) {
+    key ??= this._requireKey();
 
     if (engine === "maps") {
       // outscraper nao tem parametro de localizacao separado — o termo de
@@ -17,8 +17,9 @@ export class OutscraperAdapter extends BaseAdapter {
       const query = location ? `${q}, ${location}` : q;
 
       const data = await this._get("https://api.outscraper.cloud/maps/search-v3", {
+        signal,
         headers: { "X-API-KEY": key },
-        query: { query, ...rest },
+        query: { ...rest, query, async: false },
       });
       return this._normalizeMaps(data);
     }
@@ -26,6 +27,7 @@ export class OutscraperAdapter extends BaseAdapter {
     if (engine === "instagram") {
       if (!params.handle) throw new ProviderError("outscraper instagram precisa de params.handle");
       const data = await this._get("https://api.outscraper.cloud/instagram/profiles", {
+        signal,
         headers: { "X-API-KEY": key },
         query: { query: params.handle, async: false },
       });
@@ -36,10 +38,13 @@ export class OutscraperAdapter extends BaseAdapter {
   }
 
   _flattenGroups(data) {
-    const groups = Array.isArray(data?.data) ? data.data : [];
+    if (!Array.isArray(data?.data)) throw new ProviderError("outscraper nao retornou resultados concluidos");
+    const groups = data.data;
     const items = [];
     for (const group of groups) {
-      if (Array.isArray(group)) items.push(...group);
+      if (Array.isArray(group)) {
+        for (const item of group) items.push(item);
+      }
       else items.push(group);
     }
     return items;
