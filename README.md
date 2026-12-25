@@ -136,7 +136,9 @@ cache e histórico.
 
 - **Porta.** Defina `DASHBOARD_PORT` no ambiente ou no `.env` do ScrapeHub.
   Aceita um inteiro de 0 a 65535. O padrão é 4545. Com 0, use a URL impressa
-  após o servidor escolher a porta. O dashboard escuta em `127.0.0.1`.
+  após o servidor escolher a porta. O dashboard escuta em `127.0.0.1` e
+  responde `403` a requisições com `Host` que não seja `localhost`,
+  `127.0.0.1` ou `[::1]`, ou vindas de outra origem.
 - **Chaves.** As variáveis aceitas estão em [.env.example](.env.example).
   Google CSE precisa também de `GOOGLE_CSE_CX` e usa o primeiro ID configurado.
   Valores de chaves separados por vírgula são alternados por busca. Quando um
